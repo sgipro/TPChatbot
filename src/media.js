@@ -1,3 +1,5 @@
+import {compressed} from "./rate.js";
+
 // Only private inbound attachments use this budget. Never retain a file identifier.
 export const BAN_HINT_MS=3000;
 export const MEDIA=Object.freeze({
@@ -57,8 +59,10 @@ export function admitMedia(v,m,x,now,eligible,onBlock,verified) {
       return "tail";
     }
     if(x.group) a.tailUntil=now+MEDIA.window;
-    a.hits.push([x.mid,x.update,now,x.group||""]);
-    if(a.hits.length>=MEDIA.strikes) {
+    if(a.hits.length>=MEDIA.strikes) a.hits.shift();
+    a.hits.push([x.mid,x.update,now,x.group||"",(x.sent||0)*1000]);
+    if(a.hits.length>=MEDIA.strikes && !compressed(a.hits.map(h=>[h[2],h[4],h[0]]),MEDIA.period)) {
+      v.mutedAt=now;
       v.until=now+MEDIA.mute;
       a.hits=[];
     } else {
@@ -81,6 +85,16 @@ export function admitMedia(v,m,x,now,eligible,onBlock,verified) {
   a.items.push(now);
   a.count++;
   m.media=(m.media||0)+1;
+  // Record the first instant the cap applies, even when subsequent items
+  // are suppressed by a warm edge or only arrive after UTC midnight.
+  if(a.count===MEDIA.personal) {
+    v.mediaStoppedAt=now;
+    v.mediaStop=(m.day+1)*86400000;
+  }
+  if(m.media===MEDIA.daily) {
+    m.mediaStoppedAt=now;
+    m.mediaStop=(m.day+1)*86400000;
+  }
   // Telegram supplies no expected size. Flag a possible truncation once,
   // even if the edge will absorb every remaining item of this selection.
   if(current && current[2]<MEDIA.items && !current[3] &&

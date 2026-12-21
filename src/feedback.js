@@ -33,7 +33,10 @@ function duration(ms,muted=false) {
 export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
   if(x.type!=="private") return;
   let text, period=60000, capacity=1, retryAt, category;
-  if(detail) text=detail;
+  if(kind==="quizWait") {
+    text=(x.start?"":"【未转发】")+"暂时无法出题，";
+    retryAt=db.now()+wait;
+  } else if(detail) text=detail;
   else if(kind==="banned") {
     period=3600000;
     text="【封禁（BAN）】未转发。管理员已封禁你，解封前不接收消息。";
@@ -64,7 +67,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
   const m=db.meter;
   // Each user gets an independent first warning. Reserve separate space for
   // moderation, final outcomes and first contacts after the normal pool fills.
-  if((m.pending||0)>=240 || m.api>=apiCeiling(db.limits)) return false;
+  const skip=()=>{m.denialSkipped=(m.denialSkipped||0)+1;return false;};
   category??=kind==="limited"?"pace":kind;
   const key="alert:"+category+":"+x.uid;
   const pending=db.run("SELECT t.id,t.data FROM rates r JOIN tasks t ON t.id=r.value WHERE r.id=? AND t.phase='ready' AND t.tries=0 AND t.due IS NOT NULL",key);
@@ -72,11 +75,13 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
     const job=JSON.parse(pending.data);
     if(job.type==="receipt" && job.key===key && job.uid===x.uid) {
       job.count++;
-      if(job.refs.length<10) job.refs.push(x.mid);
+      if(job.refs.length<32) job.refs.push(x.mid);
       job.lastMid=x.mid;
       if(kind==="muted" || job.kind!=="muted") {
         // Never describe mixed denials as a single media-specific failure.
-        if(job.text!==text && kind!=="muted" && (kind==="album" || kind==="limited")) {
+        if(kind==="full" && (album || job.album)) {
+          job.text="【未转发】暂存已满，请先完成验证或等待处理。";
+        } else if(job.text!==text && kind!=="muted" && (kind==="album" || kind==="limited")) {
           job.text="【限流】未转发。发送过多，请稍后重发。";
           delete job.retryAt;
         } else {
@@ -84,16 +89,26 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
         }
         job.album=album || job.album;
       }
+      if(kind==="muted") {
+        db.run("UPDATE tasks SET data=?,due=? WHERE id=?",JSON.stringify(job),db.now(),pending.id);
+        return true;
+      }
       db.run("UPDATE tasks SET data=? WHERE id=?",JSON.stringify(job),pending.id);
       return "merged";
     }
   }
-  const first=(m.rejectionsSent||0)>=feedbackLimit(db);
-  if(first && ((m.firstAlerts||0)>=firstLimit(db) || !db.take("first:"+x.uid,1,86400000))) return false;
-  if(!db.take("ack:"+kind+":"+x.uid,capacity,period)) return false;
-  if(first) m.firstAlerts=(m.firstAlerts||0)+1;
-  else m.rejectionsSent=(m.rejectionsSent||0)+1;
-  const id=db.push({type:"receipt",uid:x.uid,mid:x.mid,text,retryAt,album,count:1,refs:[x.mid],key,kind});
+  if((m.pending||0)>=240 || m.api>=apiCeiling(db.limits)) return skip();
+  const first=(m.rejectionsSent||0)>=feedbackLimit(db),firstKey="first:"+x.uid;
+  // Check before spending either bucket. All operations share the admission transaction.
+  if(first && ((m.firstAlerts||0)>=firstLimit(db) || !db.take(firstKey,1,86400000,null,true))) return skip();
+  let delay=kind==="backlog"?400:0;
+  const reserve=kind==="limited" || kind==="backlog" || kind==="album" ? ms=>{delay=Math.max(delay,ms);} : undefined;
+  if(!db.take("ack:"+kind+":"+x.uid,capacity,period,null,false,reserve)) return skip();
+  if(first) {
+    db.take(firstKey,1,86400000);
+    m.firstAlerts=(m.firstAlerts||0)+1;
+  } else m.rejectionsSent=(m.rejectionsSent||0)+1;
+  const id=db.push({type:"receipt",uid:x.uid,mid:x.mid,text,retryAt,album,count:1,refs:[x.mid],key,kind},delay);
   db.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
     key,id,db.now());
   return true;
@@ -114,10 +129,14 @@ export function outcome(db,uid,text,mid) {
 }
 
 export function receiptBody(x,now,current) {
-  let text=x.text;
+  let text=x.text, supplement=false;
   if(current?.ban) text="【封禁（BAN）】未转发。当前已封禁。";
-  else if(current?.closed && x.kind!=="muted") text="当前对话已关闭。本条未转发。";
-  else if(current?.until>now && x.kind!=="muted") text="【限流】未转发。当前已暂停接收。";
+  else if(current?.paused) text="【未转发】服务已暂停，请恢复后补发。";
+  else if(current?.until>now && x.kind!=="muted")
+    text="【限流】未转发。暂停接收 "+duration(current.until-now,true)+"。";
+  else if(current?.closed && x.kind!=="muted") text="【未转发】当前对话已关闭。";
+  else if(current?.cooldown>now) text="【验证冷却】未转发。请 "+duration(current.cooldown-now,true)+"后重新验证。";
+  else if(current?.blockedUntil>now && x.kind!=="muted") text="【未转发】正在核对话题，请稍后再试。";
   else if(x.retryAt) {
     if(x.kind==="muted") {
       const until=Math.max(x.retryAt,current?.until||0);
@@ -125,11 +144,18 @@ export function receiptBody(x,now,current) {
       if(current?.retryAt>Math.max(now,until)) text+="请 "+duration(current.retryAt-now)+"后重发。";
     } else {
       const ms=(current?.retryAt??x.retryAt)-now;
-      text+=ms>0?"请 "+duration(ms)+"后重发。":"请重发。";
+      const verb=x.album?"核对并只补发缺项":x.kind==="quizWait"?"重试":"重发";
+      text+="请"+(ms>0?" "+duration(ms)+"后":"")+verb+"。";
+      if(x.kind==="window" && ms>10000) text+="等待期间不接收新消息。";
     }
-  }
-  if(x.album) text+="请核对相册，只补发缺项。";
-  const refs=x.count>10?"首末编号 "+x.mid+"、"+x.lastMid:"消息编号 "+x.refs?.join("、");
+  } else if(x.kind==="cooldown") text="【未转发】当时处于验证冷却期。";
+  else if(x.kind==="closed") text="【未转发】当时对话已关闭。";
+  else if(x.kind==="full" && !current?.full) text="【未转发】当时暂存已满，请核对后补发。";
+  else if(x.kind==="blocked") text="【未转发】当时话题待核对，请核对后补发。";
+  else if(x.kind==="daily" && current?.dayChanged) text="【未转发】当时媒体额度已满，请核对后补发。";
+  else supplement=x.album && !text.includes("补发");
+  if(supplement) text+="请核对相册，只补发缺项。";
+  const refs=x.count>x.refs?.length?"首末编号 "+x.mid+"、"+x.lastMid:"消息编号 "+x.refs?.join("、");
   const suffix=x.count>1?"合计 "+x.count+" 条（"+refs+"）。":"";
   return {chat_id:x.uid,...quote(x.mid),disable_notification:true,text:text+suffix};
 }

@@ -34,6 +34,7 @@ function edgeState(env) {
   const state={token:env.BOT_TOKEN,secret:env.WEBHOOK_SECRET,expected:encoder.encode(env.WEBHOOK_SECRET),
     adminIds:env.ADMIN_IDS,admins:new Set(env.ADMIN_IDS.split(",")),group:env.SUPERGROUP_ID,
     groupValid:validGroup(env.SUPERGROUP_ID),mode:env.LEGACY_MODE,binding:env.BOT,map:env.TOPIC_MAP,
+    hintsEpoch:0,
     botId:env.BOT_TOKEN.split(":")[0],ids:new Map(),buckets:new Map(),bans:new Map(),cooldowns:new Map(),recheckUntil:0,
     apiLimit:env.DAILY_API_LIMIT,updateLimit:env.DAILY_UPDATE_LIMIT,intake:circuit(),controls:circuit()};
   recent.set(env,state);
@@ -126,6 +127,58 @@ function normalize(u, env, cache) {
   return {type:"admin",uid,mid,sent,thread,cmd,event,group};
 }
 
+const quizKey=x=>"quiz:"+x.uid+":"+x.mid+":"+x.token;
+
+// Reuse only authenticated, per-event policy decisions. A pause has no
+// forward-looking TTL: a different Worker may already have resumed service.
+function policyHit(cache,item,update,now) {
+  if(item.type==="answer") return cache.buckets.get(quizKey(item))>now;
+  if(item.type!=="private") return false;
+  if(item.recipient && cache.others?.get(item.recipient)>now) return true;
+  // Only a limit that also applies to permanent trust is stable across
+  // role changes. Albums, controls and unresolved submissions stay with the DO.
+  const bound=cache.windows?.get(item.uid);
+  if(bound && !item.group && !item.recipient && item.sent>=bound.from && item.sent<bound.end &&
+     item.sent*1000<=now && now<bound.end*1000 && !(cache.intake.uncertain.get(update)>now)) return true;
+  const second=cache.paused?.get(item.uid);
+  return second && second===item.sent && now<(second+1)*1000 &&
+    !(cache.intake.uncertain.get(update)>now);
+}
+
+function policyHints(cache,item,headers,now,epoch) {
+  if(item.type==="admin" && (item.cmd==="/pause" || item.cmd==="/resume")) {
+    cache.paused?.clear();
+    cache.windows?.clear();
+    cache.hintsEpoch++;
+  } else if(item.type==="diagnose" && item.help) {
+    // /help can refresh the bot username. Ignore late stale responses too.
+    cache.others?.clear();
+    cache.hintsEpoch++;
+  } else if(item.type==="answer" && headers.get("X-TP-Stale-Quiz")==="1") {
+    cacheBlock(cache.buckets,quizKey(item),now+180000);
+  } else if(item.type==="private" && epoch===cache.hintsEpoch) {
+    if(item.recipient) {
+      const name=headers.get("X-TP-Other-Bot");
+      if(name && name!==item.recipient && (name==="-" || /^[a-z0-9_]{5,32}$/.test(name)))
+        cacheBlock(cache.others??=new Map(),item.recipient,now+1000);
+    }
+    const window=headers.get("X-TP-Window");
+    if(window && /^\d{1,13}\/\d{1,13}$/.test(window)) {
+      const [from,end]=window.split("/").map(Number);
+      if(from>0 && from<end && end-from<=3600 && from*1000<=Date.now()+1000 && now<end*1000)
+        cacheBlock(cache.windows??=new Map(),item.uid,{from,end});
+    }
+    const hint=headers.get("X-TP-Paused");
+    if(hint && item.sent && /^\d{1,16}\/\d{1,16}$/.test(hint)) {
+      const [start,observed]=hint.split("/").map(Number), sent=item.sent*1000;
+      // Limit repeated reminders only within this sender's confirmed
+      // pause second. A missing timestamp or an ambiguous boundary goes back to the DO.
+      if(start>0 && start<=sent && sent<observed && observed<=Date.now()+1000 && now<sent+1000)
+        cacheBlock(cache.paused??=new Map(),item.uid,item.sent);
+    }
+  }
+}
+
 export async function webhook(request, env, ctx) {
   const url = new URL(request.url);
   if (url.pathname.startsWith("/restore/") || url.pathname.startsWith("/migrate/")) return recoveryPage(request,url,env,configured(env));
@@ -161,15 +214,21 @@ export async function webhook(request, env, ctx) {
     if(!item.target || url.search) return ok();
   }
   try {
-    const botId=cache.botId, now=Date.now();
+    const botId=cache.botId, now=Date.now(),epoch=cache.hintsEpoch;
+    if(policyHit(cache,item,u.update_id,now)) return ok();
     // Only cache a *confirmed* empty DO bucket. Never cache access grants.
     // Private messages, answers and usage queries have independent refill times.
     const bucket=item.type==="diagnose" ? (item.help?"help":"diagnose") : item.type==="admin" ? (item.cmd==="/usage"?"usage:"+item.uid:null) : item.type+":"+item.uid;
     const personal=item.type==="private" || item.type==="answer";
     const maintenance=protectedCommand(item);
     const lane=maintenance?cache.controls:cache.intake;
-    if((item.type==="private" && cache.cooldowns.get(item.uid)>now) ||
-       (personal && (cache.bans.get(item.uid)>now || cache.buckets.get("mute:"+item.uid)>now)) ||
+    // A different isolate can release a ban or cooldown immediately. For
+    // dated messages never extend that hint into a new Telegram second.
+    const revocable=cache.bans.get(item.uid);
+    const cooling=item.type==="private" && cache.cooldowns.get(item.uid);
+    const confirmed=hint=>hint?.until>now && (!item.sent || item.sent*1000<hint.at);
+    if(confirmed(cooling) ||
+       (personal && (confirmed(revocable) || cache.buckets.get("mute:"+item.uid)>now)) ||
        (bucket && cache.buckets.get(bucket)>now) || mediaBlock(cache.buckets,item,now)) {
       if(isMedia(item)) {
         const day=Math.floor(now/86400000);
@@ -192,6 +251,7 @@ export async function webhook(request, env, ctx) {
       return unavailable(lane);
     }
     if(result.status===200) {
+      policyHints(cache,item,result.headers,now,epoch);
       // These commands can change the authoritative pause or storage state.
       // Allow a single early recheck, never treat a status query as recovery.
       if(maintenance && cache.intake.until && !cache.intake.leases.size &&
@@ -200,16 +260,18 @@ export async function webhook(request, env, ctx) {
       // An unban may address a thread, not an explicit UID. Discard only
       // negative hints. Recheck storage even if an old response arrives late.
       if(item.type==="admin" && ["/unban","/reset","/trust"].includes(item.cmd)) {
+        cache.windows?.clear();
+        cache.hintsEpoch++;
         cache.bans.clear();
         cache.cooldowns.clear();
         cache.recheckUntil=Date.now()+BAN_HINT_MS;
       } else if(personal && now>=cache.recheckUntil &&
                 Number(result.headers.get("X-Ban-Wait"))===BAN_HINT_MS && now+BAN_HINT_MS>Date.now()) {
-        cacheBlock(cache.bans,item.uid,now+BAN_HINT_MS);
+        cacheBlock(cache.bans,item.uid,{at:now,until:now+BAN_HINT_MS});
       }
       const cooldown=Number(result.headers.get("X-Cooldown-Wait"));
       if(item.type==="private" && now>=cache.recheckUntil && cooldown>0)
-        cacheBlock(cache.cooldowns,item.uid,now+Math.min(cooldown,BAN_HINT_MS));
+        cacheBlock(cache.cooldowns,item.uid,{at:now,until:now+Math.min(cooldown,BAN_HINT_MS)});
       if(isMedia(item)) {
         const scope=result.headers.get("X-Media-Block"),ms=Number(result.headers.get("X-Media-Wait"));
         const daily=scope==="all" || scope==="user";

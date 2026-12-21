@@ -1,5 +1,6 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {apiCeiling,rejection} from "./feedback.js";
+import {covers,rememberWait,shortenWait} from "./denials.js";
+import {apiCeiling,rejection,outcome} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
 import {protectedCommand} from "./service.js";
@@ -42,6 +43,7 @@ export class Store {
     this.outsideReads=0;
     this.operations=0;
     this.loaded=new WeakMap();
+    this.waits=new Map();
     this.bans=new Map();
     this.cooldowns=new Map();
     this.rejects=0;
@@ -106,7 +108,7 @@ export class Store {
       if(cfg.scope!==expectedScope) throw new ScopeError("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,alerts:undefined,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
-        rejectionsSent:0,firstAlerts:0,unreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
+        rejectionsSent:0,firstAlerts:0,denialSkipped:0,unreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
       delete m.controls;
@@ -123,7 +125,7 @@ export class Store {
         if(!preflight) delete m.provisional;
         const result=fn(m);
         // Read-only rejection or maintenance check. Carry reads to the next tx.
-        if(m.write===beforeWrite && (result==="limited" || result==="banned" || result===SKIP)) {
+        if(m.write===beforeWrite && (result==="limited" || result==="banned" || result?.denied==="held" || result?.denied==="stale" || result?.denied==="recipient" || result===SKIP)) {
           this.outsideReads+=m.read-before;
           return result;
         }
@@ -146,7 +148,7 @@ export class Store {
   }
 
   // Token buckets with fractional refill, all updates in the same SQLite transaction.
-  take(key,capacity,period,onWait) {
+  take(key,capacity,period,onWait,checkOnly=false,reserve) {
     const now=this.now();
     // Shared counters change on many tasks. Store them in the
     // existing budget commit. Seed from old rates exactly once on upgrade.
@@ -154,9 +156,15 @@ export class Store {
     const buckets=shared ? (this.meter.buckets??={}) : null;
     const r=buckets?.[key] ?? this.run("SELECT value,stamp FROM rates WHERE id=?",key);
     const left=r ? Math.min(capacity,r.value+Math.max(0,now-r.stamp)*capacity/period) : capacity;
-    const remaining=left<1 ? left : left-1;
+    // A pending summary may book the next refill, never a second one.
+    if(left<1 && reserve && left>=0) reserve(Math.ceil((1-left)*period/capacity));
+    else if(left<1) {
+      onWait?.(Math.ceil((1-left)*period/capacity));
+      return false;
+    }
+    const remaining=left-1;
     if(remaining<1 && onWait) onWait(Math.ceil((1-remaining)*period/capacity));
-    if(left<1) return false;
+    if(checkOnly) return true;
     if(shared) buckets[key]={value:remaining,stamp:now};
     else this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
       key,remaining,now);
@@ -190,19 +198,26 @@ export class Store {
     const now=this.now();
     const media=isMedia(x),m=this.meter;
     const block=(scope,ms,why)=>onBlock?.(scope,ms??((m.day+1)*DAY-now),why);
-    if(media && m.media>=MEDIA.daily) {
-      // The shared cap is global. Notification suppression is per sender.
-      m.mediaStop=(m.day+1)*DAY;
-      block("user",undefined,"global");return "daily";
-    }
     const v=this.flood(x.uid)??{hits:[]};
     if(v.until>now) { onWait?.(v.until-now,true); return null; }
     // A Telegram timestamp identifies only a second. Do not replay an item
     // of uncertain origin across a mute, or silently lose a fresh one.
-    if(x.sent && x.sent*1000<v.until) return (x.sent+1)*1000>v.until?"boundary":"expired";
+    const sent=x.sent*1000;
+    if(sent<v.until) {
+      if(sent+1000>v.until) return "boundary";
+      return !v.mutedAt || sent<=v.mutedAt ? "late" : "expired";
+    }
+    if(media && m.media>=MEDIA.daily) {
+      m.mediaStop=(m.day+1)*DAY;
+      m.mediaStoppedAt??=now;
+      block("user",undefined,"global");return "daily";
+    }
     if(media && v.media?.day<m.day && v.media.count>=MEDIA.personal)
       v.mediaStop=(v.media.day+1)*DAY;
-    if(media && x.sent && x.sent*1000<Math.max(m.mediaStop||0,v.mediaStop||0)) return "expired";
+    for(const ledger of media?[v,m]:[]) {
+      if(now>=ledger.mediaStop && sent<ledger.mediaStop)
+        return !ledger.mediaStoppedAt || sent<=ledger.mediaStoppedAt ? "lateMedia" : "expired";
+    }
     const verified=u && (u.verified==="trusted" || u.verified>now) && !u.closed && !u.blockedUntil && !(u.cooldown>now);
     // The first admitted item pays for the group. Even with zero tokens,
     // later items must still reach their own media and attachment checks.
@@ -213,6 +228,7 @@ export class Store {
     if(accepted===null) return null;
     if(accepted==="tail") return "groups";
     if(accepted===true && plan) {
+      delete v.refused;
       const slot=chargeRate(v,x,now,plan);
       if(slot.at>now) {
         // Rotate only future, first-attempt slots. Reordering changes neither
@@ -235,8 +251,9 @@ export class Store {
       }
     } else if(accepted==="rate") {
       if(plan.reason==="backlog") return "backlog";
-      onLimit(plan);
       strike(v,x,now,plan.window);
+      if(plan.window) plan.range=rememberWait(this,u,v,x,"window",now+plan.wait,now);
+      onLimit(plan);
     }
     if(v.until>now) {
       v.hits=[];
@@ -270,10 +287,13 @@ export class Store {
 
   admit(x,inline,onWait,onBlock,onCommit) {
     const prefix=this.seenPrefix;
+    const guard=this.waits.get(x.uid);
+    if(guard && !x.recipient && guard.epoch===(this.service.epoch||0) && guard.prefix===prefix &&
+        covers(guard.range,x,this.now())) return {denied:"held",range:guard.range};
     const sig=this.unseenSignature(x,prefix);
     if(!sig) return "duplicate";
     const maintenance=protectedCommand(x);
-    let wait=0, muted=false, scope, reason, savePaced, limit;
+    let wait=0, muted=false, scope, reason, savePaced, limit, user, range;
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
@@ -286,6 +306,10 @@ export class Store {
         if(v.until>now) { waiting(v.until-now,true);return "limited"; }
         if(x.sent && (x.sent+1)*1000<=v.until) return "limited";
         strike(v,x,now,true);
+        let until=now+900000;
+        if(kind==="full") until=Math.min(until,user.challenge?.until??until);
+        if(kind==="blocked") until=Math.min(until,user.blockedUntil);
+        range=rememberWait(this,user,v,x,kind,until,now);
         this.saveFlood(x.uid,v,now);
         if(v.until>now) {
           waiting(v.until-now,true);
@@ -300,17 +324,17 @@ export class Store {
         if(!scope && !muted) blocked("group",MEDIA.period);
       }
       const queued=rejection(this,x,kind,wait,scope,reason,detail,limit);
-      return {denied:kind,queued,wait};
+      return {denied:kind,queued,wait,range:range||limit?.range};
     };
-    return this.tx(m=>{
-      if(x.recipient && x.recipient!==m.botName) return "limited";
+    const result=this.tx(m=>{
+      if(x.recipient && x.recipient!==m.botName)
+        return x.type==="private"?{denied:"recipient",botName:m.botName||""}:"limited";
       if(x.cmd==="/shutdown" || x.cmd==="/migrate") {
         const prompt=m.shutdownRequest;
         if(x.cb && (!prompt || (prompt.cmd||"/shutdown")!==x.cmd || prompt.uid!==x.uid || prompt.mid!==x.mid || prompt.nonce!==x.nonce ||
            prompt.target!==x.target || prompt.expires<=this.now())) return "limited";
         if(!x.cb && (x.mid<=(m.shutdownMid||0) || x.mid<=(m.service?.mid||0))) return "limited";
       }
-      let user;
       if(x.type==="private" || x.type==="answer") {
         try { user=this.user(x.uid); }
         catch(e) { if(!(e instanceof InvalidUser)) throw e; user=null; }
@@ -318,6 +342,26 @@ export class Store {
           blocked("group",MEDIA.period);return "limited";
         }
         if(user?.ban) return deny("banned");
+        if(x.type==="answer") {
+          // A genuine answer can race the quiz API response. When only the
+          // Telegram message ID is still unknown, queue and recheck at delivery.
+          const c=user?.challenge, now=this.now();
+          if(this.quiet(x.uid,onWait)) return "limited";
+          if(user?.cooldown>now || user?.closed || !c || c.until<=now ||
+              c.token!==x.token || (c.mid && c.mid!==x.mid)) {
+            const stale={denied:"stale"};
+            // A single bounded, inline callback hint per expired quiz.
+            // Fabricated and already-consumed buttons receive no response.
+            if(c?.mid===x.mid && c.token===x.token && c.until<=now && !user.closed &&
+              !c.expiryNoticed && !(user.cooldown>now) && m.api<apiCeiling(this.limits) &&
+              this.take("out",24,1000)) {
+              c.expiryNoticed=true;
+              this.save(user);
+              m.api++;stale.explain=true;
+            }
+            return stale;
+          }
+        }
         if(x.pausedReject) {
           if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now() || this.quiet(x.uid))
             return "limited";
@@ -326,8 +370,21 @@ export class Store {
           return r;
         }
         const pastCooldown=user?.cooldown && user.cooldown<=this.now()?user.cooldown:0;
-        if(x.type==="private" && x.sent && x.sent*1000<Math.max(user?.rejectBefore||0,pastCooldown))
-          return "limited";
+        if(x.type==="private" && x.sent) {
+          const end=Math.max(user?.rejectBefore||0,pastCooldown);
+          if(x.sent*1000<end) {
+            const start=end===pastCooldown?user?.cooledAt:user?.restrictedAt;
+            if((x.sent+1)*1000>end || !start || x.sent*1000<=start)
+              return deny("boundary","【未转发】接收状态已变更，请重发。");
+            return "limited";
+          }
+          if(!x.group && x.sent<user?.refusals?.at(-1)?.end) {
+            const period=user.refusals.findLast(r=>covers(r,x,this.now()));
+            if(period?.changed && x.sent===period.end-1)
+              return deny("boundary","【未转发】接收状态已变更，请重发。");
+            if(period) return {denied:"held",range:period};
+          }
+        }
         if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
           wait=user.cooldown-this.now();
           return deny("cooldown");
@@ -350,22 +407,23 @@ export class Store {
             if(x.group && !verified) {
               const kept=user.pending.filter(item=>item.group===x.group).length;
               if(kept) m.mediaClipped=(m.mediaClipped||0)+1;
-              return deny("full","验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。");
+              return deny("full","【未转发】验证前暂存已满。本相册已暂存 "+kept+" 项，请先答题。");
             }
             return deny("full","待发消息已满，本条未转发，请稍后重发。");
           }
         }
         const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{savePaced=save;},plan=>{limit=plan;});
         if(allowed==="boundary") return deny("boundary","【限流】未转发。暂停刚结束，请重发本条。");
-        if(allowed==="backlog") return deny("backlog","【积压】未转发。请稍后重发本条。");
+        if(allowed==="late" || allowed==="lateMedia")
+          return deny("late","【未转发】消息延迟到达，请核对后补发。");
+        if(allowed==="backlog") return deny("backlog","【积压】未转发。请稍后补发。");
         // A retry or an existing penalty must not generate another alert.
         if(allowed==="expired" || (allowed===null && scope!=="user")) return "limited";
         if(allowed!==true) {
           reason??=allowed;
           return deny(muted?"muted":"limited");
         }
-      } else if((x.type==="answer" && this.quiet(x.uid,onWait)) ||
-          !this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
+      } else if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
       // Normal traffic cannot spend the reserve. Charge an eligible command
       // only once, after deduplication, in the same commit as its queue row.
       let refill=500;
@@ -400,6 +458,11 @@ export class Store {
       this.push(x);
       return "queued";
     },!maintenance);
+    if(result?.range && result.range.end*1000>this.now()) {
+      if(this.waits.size>=512 && !this.waits.has(x.uid)) this.waits.delete(this.waits.keys().next().value);
+      this.waits.set(x.uid,{range:result.range,epoch:this.service.epoch||0,prefix});
+    }
+    return result;
   }
 
   stageStaff(x) {
@@ -530,6 +593,7 @@ export class Store {
     const epoch=this.service.epoch||0;
     if(!raw && (user.serviceEpoch||0)!==epoch) {
       row.normalized=true;
+      shortenWait(user,this.service.pausedAt||this.now(),true);
       user.pending=[];
       user.albums={};
       delete user.challenge;
@@ -556,9 +620,21 @@ export class Store {
   }
   save(u) {
     // Eviction is safe even on rollback. Never cache an authorization.
+    this.waits.delete(u.uid);
     this.bans.delete(u.uid);
     this.cooldowns.delete(u.uid);
     const original=this.loaded.get(u), now=this.now();
+    if(original?.normalized && original.retired===undefined) {
+      const pending=JSON.parse(original.data).pending;
+      if(pending?.length) outcome(this,u.uid,"【未转发】服务暂停，暂存的 "+pending.length+" 项已取消。",pending[0].mid);
+    }
+    if(u.refusals) {
+      shortenWait(u,now);
+      if(u.refusals[0]?.end*1000<=now-DAY) {
+        u.refusals=u.refusals.filter(r=>r.end*1000>now-DAY);
+        if(!u.refusals.length) delete u.refusals;
+      }
+    }
     if(original?.retired!==undefined && original.thread) {
       this.run("INSERT INTO retired_topics(thread,uid,generation) VALUES(?,?,?)",original.thread,u.uid,original.retired);
     }

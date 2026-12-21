@@ -17,6 +17,8 @@ function trip(c,now,ms,reason,shared=false) {
   c.until=now+ms;
   c.delay=ms;
   c.reason=reason;
+  if(reason==="daily") c.stopDay=Math.floor(now/DAY);
+  c.followUp=undefined;
   c.shared=shared;
   c.probing=false;
 }
@@ -77,8 +79,11 @@ function enter(c,x,now) {
     c.leases.delete(lease);
   }
   if(c.leases.size>=16 || c.actors.get(x.uid)>now || c.faults.get(x.update)?.until>now) return;
-  const probe=!!c.until && c.until<=now;
-  if(c.until>now) {
+  // A duplicate at the UTC rollover may consume the first probe. Give
+  // another sender a single exclusive check, never an admission grant.
+  const followUp=c.followUp && c.followUp.uid!==x.uid && c.followUp.update!==x.update;
+  const probe=!!c.until && (c.until<=now || followUp);
+  if(c.until>now && !probe) {
     if(c.probing || c.reason==="refill" || c.reason==="binding") return;
     if(!edge.control && c.uncertain.get(x.update)>now && !(c.checkAt>now)) {
       c.uncertain.delete(x.update);
@@ -95,6 +100,7 @@ function enter(c,x,now) {
     } else return;
   }
   if(probe) {
+    c.followUp=undefined;
     c.generation++;
     c.probing=true;
     c.until=now+TIMEOUT+1000;
@@ -139,7 +145,13 @@ export async function admit(env,c,x) {
         } else if(lease.probe) {
           // A policy denial or a duplicate is final for this update only.
           c.probing=false;
-          c.until=Date.now()+Math.min(60000,c.delay || 1000);
+          const now=Date.now(),day=Math.floor(now/DAY);
+          if(c.reason==="daily" && c.stopDay<day) {
+            c.stopDay=day;
+            c.followUp={uid:x.uid,update:x.update};
+            c.delay=1000;
+          }
+          c.until=now+Math.min(60000,c.delay || 1000);
         }
       }
       return r;

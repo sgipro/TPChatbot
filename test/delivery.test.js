@@ -173,6 +173,7 @@ test("buffered messages awaiting validation receive a single cancellation on res
 test("cooldown cache hits cannot be replayed after expiry",async t=>{
   const h=base(t);h.db.tx(()=>{const u=h.db.user(11);u.cooldown=h.now()+60000;h.db.save(u);});
   const p=h.pm(11,2);p.message.date=h.now()/1000;
+  h.advance(1); // The confirmation must be later than this Telegram second's start.
   await h.send(h.pm(11,1));await h.send(p);assert.equal(h.stubCalls,1);
   await later(h,62000);h.restart();await h.send(p);await h.send(h.pm(11,3));assert.deepEqual(sent(h),[3]);
 });

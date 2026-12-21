@@ -198,14 +198,14 @@ test("a trailing album before verification states the real gap restriction",asyn
 });
 test("deferred work is bounded and old traffic cannot mint tokens or use a live fourth slot",async t=>{
   const h=sender(t);const start=h.now();
-  for(let i=1;i<=11;i++) {
+  for(let i=1;i<=15;i++) {
     const p=h.pm(11,i);p.message.date=start/1000-120+i*2;await h.send(p);
   }
   const v=rate(h);
   assert.equal(v.times.length,10);assert.ok(v.at<=start+15000);assert.equal(v.hits.length,0);
-  assert.ok(receipts(h).some(c=>c.text.includes("积压")));
   h.restart();
   for(let i=0;i<15;i++) {h.advance(1000);await h.pump();}
+  assert.ok(receipts(h).some(c=>c.text.includes("积压") && c.text.includes("消息编号 11、12、13、14、15")));
   assert.deepEqual(sent(h),Array.from({length:10},(_,i)=>i+1));
   assert.equal(usage(h).pending,0);assert.equal(await h.ctx.storage.getAlarm(),null);
 });

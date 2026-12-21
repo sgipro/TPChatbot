@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/security.test.js test/delivery.test.js test/outage.test.js test/limits.test.js",
+    "test": "node --test test/security.test.js test/delivery.test.js test/outage.test.js test/limits.test.js test/cadence.test.js test/recovery.test.js test/edge-guards.test.js test/denials.test.js",
     "test:runtime": "node test/runtime.cjs"
   },
   "cloudflare": {

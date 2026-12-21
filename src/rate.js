@@ -39,7 +39,10 @@ export function nextLimit(v,now,trusted) {
 export function ratePlan(v,x,now,verified,trusted) {
   const {window,wait}=nextLimit(v,now,trusted);
   if(window) return {reason:"window",window,wait};
-  const line=(v.line||[]).filter(s=>s.at>now || s.t>now-BUFFER-STEP*BURST);
+  // After a full refill there are no source dependencies on the last burst.
+  // Keep any outstanding reservations and the independent rolling counters.
+  const line=v.fullAt<=now && !(v.at>now) ? [] :
+    (v.line||[]).filter(s=>s.at>now || s.t>now-BUFFER-STEP*BURST);
   if(wait && (x.group || !delayed(line,x,now))) return {reason:"tokens",wait};
   const hold=verified && !x.start && x.sent*1000<now-60000 && x.sent*1000>=now-86400000;
   const at=x.group ? now : Math.max(now+wait,v.at>now?v.at+1000:hold?now+400:now);
@@ -68,26 +71,38 @@ export function chargeRate(v,x,now,plan) {
   return slot;
 }
 
+// All denials still stand. At the penalty threshold (3, 5 or 8 samples),
+// a compressed batch may explain fast arrivals. Require plausible Telegram
+// dates in message-ID order, including when retries arrived out of order.
+// Missing dates and pre-upgrade records cannot excuse a burst.
+export function compressed(samples,period) {
+  const ordered=samples.slice().sort((a,b)=>a[2]-b[2]);
+  let last=0, mid=0;
+  for(const [received,sent,id] of ordered) {
+    if(!Number.isSafeInteger(sent) || sent<=0 || sent>received || sent<received-86400000 ||
+       !Number.isSafeInteger(id) || id<=mid || sent<last) return false;
+    last=sent;
+    mid=id;
+  }
+  return last-ordered[0][1]>=period;
+}
+
 // Count a rapid flood separately when admission is already unavailable.
-// A batch of old, spaced-out messages can arrive together after an outage.
-// Source seconds may prevent a false penalty, never grant admission.
 export function strike(v,x,now,unavailable) {
   if(unavailable) {
     const retries=v.retries=(v.retries||[]).filter(r=>r[0]>now-10000).slice(-7);
-    const sent=x.sent*1000;
-    retries.push([now,sent<=now+1000 && sent>=now-86400000 ? sent : now]);
-    if(retries.length<8) return;
-    const times=retries.map(r=>r[1]);
-    if(Math.max(...times)-Math.min(...times)>=10000) return;
+    retries.push([now,(x.sent||0)*1000,x.mid]);
+    if(retries.length<8 || compressed(retries,10000)) return;
   } else {
-    v.hits=v.hits.filter(h=>h[2]>now-10000);
-    v.hits.push([x.mid,x.update,now]);
-    if(v.hits.length<5) return;
+    v.hits=v.hits.filter(h=>h[2]>now-10000).slice(-4);
+    v.hits.push([x.mid,x.update,now,(x.sent||0)*1000]);
+    if(v.hits.length<5 || compressed(v.hits.map(h=>[h[2],h[3],h[0]]),10000)) return;
   }
   const penalties=v.penalties=(v.penalties||[]).filter(t=>t>now-86400000).slice(-4);
   penalties.push(now);
   const recent=penalties.filter(t=>t>now-1800000).length;
   const duration=penalties.length>=5 ? MAX_MUTE : recent>=3 ? 1800000 : recent===2 ? 600000 : 60000;
+  v.mutedAt=now;
   v.until=now+duration;
   v.hits=[];
   delete v.retries;

@@ -1,4 +1,4 @@
-import {quote,outcome} from "./feedback.js";
+import {quote,outcome,rejection} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
 import {MEDIA} from "./media.js";
@@ -67,10 +67,24 @@ export class Logic {
     this.db.push({type:"notice",chat,text,thread,mid});
   }
 
-  challenge(u) {
+  // Queue a single terminal result before dropping a buffer, in the same
+  // transaction. Do not expose the other messages or their contents.
+  cancelBuffer(u,cause,task) {
+    if(!u.pending.length) return;
+    const text="【未转发】"+cause+"，暂存的 "+u.pending.length+" 项已取消。";
+    outcome(this.db,u.uid,text+(task?"任务 "+task:""),u.pending[0].mid);
+    u.pending=[];
+  }
+
+  challenge(u,x) {
     const db=this.db, now=this.now();
-    if(u.challenge?.until>now || u.cooldown>now) return;
-    if(!db.take("quiz:"+u.uid,3,300000)) return;
+    if(u.challenge?.until>now) return true;
+    // Never put a message into a buffer whose quiz cannot be issued.
+    let wait;
+    if(!db.take("quiz:"+u.uid,3,300000,ms=>wait=ms)) {
+      rejection(db,x,"quizWait",wait);
+      return false;
+    }
     const q=question();
     const opts=[q.correct_answer,...q.incorrect_answers];
     for(let i=opts.length-1;i>0;i--) {
@@ -79,6 +93,7 @@ export class Logic {
     }
     u.challenge={token:token(),until:now+180000,fail:0,correct:opts.indexOf(q.correct_answer)};
     db.push({type:"quiz",uid:u.uid,token:u.challenge.token,question:q.question,opts});
+    return true;
   }
 
   // Admission can merge an album while the queue sleeps. Keep migration
@@ -101,7 +116,10 @@ export class Logic {
       if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,"当前对话已关闭。本条未转发。",undefined,x.mid);
       return;
     }
-    if(!trusted(u,now) && u.challenge && u.challenge.until<=now) expire(u);
+    if(!trusted(u,now) && u.challenge && u.challenge.until<=now) {
+      this.cancelBuffer(u,"验证已过期");
+      expire(u);
+    }
     if(u.blockedUntil) {
       if(now<u.blockedUntil) {
         if(db.take("blocked:"+u.uid,1,60000)) this.notify(u.uid,"正在核对话题，本条未转发，请稍后重发。",undefined,x.mid);
@@ -113,15 +131,22 @@ export class Logic {
       u.verified=0;
     }
     if(u.cooldown>now) return;
-    if(!trusted(u,now) && !u.challenge && u.pending.length) expire(u);
+    const verified=trusted(u,now);
+    if(!verified) {
+      if(!u.challenge && u.pending.length) {
+        this.cancelBuffer(u,"验证未完成");
+        expire(u);
+      }
+      if(!this.challenge(u,x)) return;
+    }
     if(!x.start) {
       // Avoid rebuilding an empty buffer and serializing an unchanged account.
       // Newly imported mappings and epoch resets must still be saved.
-      if(!u.pending.length && !u.creating && trusted(u,now) && db.stableMapping(u)) {
+      if(!u.pending.length && !u.creating && verified && db.stableMapping(u)) {
         return this.route(u,x,0,head);
       }
-      if(u.pending.length>=(trusted(u,now)?10:5)) {
-        if(x.group && !trusted(u,now)) {
+      if(u.pending.length>=(verified?10:5)) {
+        if(x.group && !verified) {
           if(db.take("albumFull:"+u.uid,1,60000)) {
             const kept=u.pending.filter(item=>item.group===x.group).length;
             this.notify(u.uid,"验证前最多暂存 5 条消息。本相册已暂存 "+kept+" 项，超出的项目未保存。请先答题，再核对并补发缺少的内容。",undefined,x.mid);
@@ -131,7 +156,7 @@ export class Logic {
       }
       u.pending.push({mid:x.mid,group:x.group});
     }
-    if(!trusted(u,now)) return this.challenge(u);
+    if(!verified) return;
     if(x.start) this.notify(u.uid,"验证有效，可以发送消息。");
     this.release(u);
   }
@@ -146,6 +171,10 @@ export class Logic {
         const days=Number(this.env.VERIFIED_DAYS);
         u.verified=this.now()+(Number.isInteger(days)&&days>=7&&days<=30?days:30)*DAY;
         delete u.strikes;
+        if(u.cooldown>(u.rejectBefore||0)) {
+          u.rejectBefore=u.cooldown;
+          u.restrictedAt=u.cooledAt;
+        }
         delete u.cooldown;
         delete u.challenge;
         this.db.push({type:"answered",uid:u.uid,mid:x.mid});
@@ -153,8 +182,10 @@ export class Logic {
         u.strikes=Math.min(4,(u.strikes||0)+1);
         const minutes=[5,15,30,60][u.strikes-1];
         text="请在 "+minutes+" 分钟后重试并重发消息。";
+        this.cancelBuffer(u,"验证未通过");
         expire(u);
-        u.cooldown=this.now()+minutes*60000;
+        u.cooledAt=this.now();
+        u.cooldown=u.cooledAt+minutes*60000;
       } else text="答案错误，请重试。";
     }
     if(!u.ban && (changed || !(u.cooldown>this.now()))) this.db.push({type:"answerNotice",uid:x.uid,cb:x.cb,text});
@@ -232,12 +263,9 @@ export class Logic {
 
   manage(u,x) {
     const db=this.db;
-    const cancelBuffered=()=>{
-      if(u.pending.length) outcome(db,u.uid,"【未转发】会话状态已改变，暂存的 "+u.pending.length+" 项已取消。",u.pending[0].mid);
-    };
     if(x.event) {
       if(x.mid>(u.lastControl||0)) {
-        cancelBuffered();
+        this.cancelBuffer(u,"会话状态已改变");
         u.lastControl=x.mid;
         u.closed=x.event==="closed";
         expire(u);
@@ -256,13 +284,15 @@ export class Logic {
     }
     if(x.mid<=(u.lastControl||0)) return;
     u.lastControl=x.mid;
-    cancelBuffered();
+    this.cancelBuffer(u,"会话状态已改变");
     expire(u);
-    if((x.cmd==="/trust" || x.cmd==="/reset") && u.cooldown>this.now())
-      u.rejectBefore=this.now();
+    if((x.cmd==="/trust" || x.cmd==="/reset") && u.cooldown>(u.rejectBefore||0)) {
+      u.rejectBefore=Math.min(this.now(),u.cooldown);
+      u.restrictedAt=u.cooledAt;
+    }
     switch(x.cmd) {
-      case "/ban": u.ban=true; u.verified=0; break;
-      case "/unban": if(u.ban) u.rejectBefore=this.now(); u.ban=false; break;
+      case "/ban": u.ban=true; u.bannedAt=this.now(); u.verified=0; break;
+      case "/unban": if(u.ban) {u.rejectBefore=this.now();u.restrictedAt=u.bannedAt;} u.ban=false; break;
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
         if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);
@@ -292,6 +322,7 @@ export class Logic {
   }
 
   lost(u) {
+    this.cancelBuffer(u,"原话题不可用");
     expire(u);
     u.thread=null;
     u.verified=0;
