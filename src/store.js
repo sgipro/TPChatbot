@@ -1,5 +1,6 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
 import {covers,rememberWait,shortenWait} from "./denials.js";
+import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
@@ -108,7 +109,8 @@ export class Store {
       if(cfg.scope!==expectedScope) throw new ScopeError("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,alerts:undefined,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
-        rejectionsSent:0,firstAlerts:0,denialSkipped:0,unreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
+        rejectionsSent:0,firstAlerts:0,denialSkipped:0,unreported:0,denials:undefined,
+        staffLimited:0,staffFailed:0,staffReports:0,staffUnreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
       delete m.controls;
@@ -288,7 +290,7 @@ export class Store {
   admit(x,inline,onWait,onBlock,onCommit) {
     const prefix=this.seenPrefix;
     const guard=this.waits.get(x.uid);
-    if(guard && !x.recipient && guard.epoch===(this.service.epoch||0) && guard.prefix===prefix &&
+    if(guard && !guard.range.changed && !x.recipient && guard.epoch===(this.service.epoch||0) && guard.prefix===prefix &&
         covers(guard.range,x,this.now())) return {denied:"held",range:guard.range};
     const sig=this.unseenSignature(x,prefix);
     if(!sig) return "duplicate";
@@ -378,7 +380,7 @@ export class Store {
               return deny("boundary","【未转发】接收状态已变更，请重发。");
             return "limited";
           }
-          if(!x.group && x.sent<user?.refusals?.at(-1)?.end) {
+          if(x.sent<user?.refusals?.at(-1)?.end) {
             const period=user.refusals.findLast(r=>covers(r,x,this.now()));
             if(period?.changed && x.sent===period.end-1)
               return deny("boundary","【未转发】接收状态已变更，请重发。");
@@ -423,7 +425,12 @@ export class Store {
           reason??=allowed;
           return deny(muted?"muted":"limited");
         }
-      } else if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) return "limited";
+      } else if(!this.take(x.type+":"+x.uid,x.type==="answer"?8:45,60000,onWait)) {
+        if(x.type!=="admin" || x.event) return "limited";
+        // A dropped item must never be admitted on a cold retry after refill.
+        this.remember(x,sig);
+        return {denied:"staff",queued:staffReport(this,x,"limit")};
+      }
       // Normal traffic cannot spend the reserve. Charge an eligible command
       // only once, after deduplication, in the same commit as its queue row.
       let refill=500;
@@ -535,7 +542,7 @@ export class Store {
     // Prioritize new service commands in FIFO order, without changing retry deadlines.
     const now=this.now(), due=protectedCommand(data) ? 0 : now+delay;
     const sql="INSERT INTO tasks(due,born,tries,phase,data) VALUES(?,?,0,'ready',?)";
-    const link=data.readyAt || data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt";
+    const link=data.readyAt || data.type==="flush" || data.type==="staffAlbum" || data.type==="receipt" || data.type==="staffResult";
     return this.run(link?sql+" RETURNING id":sql,due,now,encode(data))?.id;
   }
   due() {
@@ -548,8 +555,11 @@ export class Store {
     this.meter.pending--;
     if(failure) {
       // Retain only delivery references, never the callback, question or message body.
-      const {type,uid,ids,mid,thread,update,ticket}=failure==="invalid" ? {} : JSON.parse(row.data);
+      const {type,uid,ids,mid,thread,update,ticket,actor}=failure==="invalid" ? {} : JSON.parse(row.data);
       if(type==="receipt") this.meter.unreported=(this.meter.unreported||0)+1;
+      if(type==="staffResult") this.meter.staffUnreported=(this.meter.staffUnreported||0)+1;
+      else if(type==="admin" || type==="staffAlbum" || (actor && ["send","flush","topic"].includes(type)))
+        this.meter.staffFailed=(this.meter.staffFailed||0)+1;
       const code=failureCode(failure,issue),generation=this.meter.service?.generation;
       this.run("UPDATE tasks SET due=NULL,phase=?,data=? WHERE id=?",failure,
         encode({type,uid,ids,mid,thread,update,ticket,code,generation}),row.id);

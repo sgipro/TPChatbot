@@ -50,19 +50,21 @@ test("a successful help refresh invalidates a cached previous /start recipient",
   assert.equal(h.usage().received,before+1);
 });
 
-test("confirmed pause suppresses only the same sender and second, excluding older replays and unknown dates",async t=>{
+test("confirmed pause rechecks new IDs in memory and isolates older replays and unknown dates",async t=>{
   const h=setup(t);await h.send(h.admin(0,"/pause"));
   h.advance(100);const start=h.stubCalls;
   await h.send(h.fresh(11,1));
   assert.equal((await h.lastResponse.json()).method,"sendMessage");
   assert.equal(h.lastResponse.headers.get("X-TP-Paused"),null);
+  const ops=h.db.operations;
   for(let i=2;i<=500;i++)assert.equal(await h.request(h.fresh(11,i)),200);
-  assert.equal(h.stubCalls,start+1);
+  assert.equal(h.stubCalls,start+500);
+  assert.equal(h.db.operations,ops);
   const old=h.fresh(11,501);old.message.date-=5;
   await h.send(old);
   assert.ok(h.calls.some(c=>c.chat_id===11 && c.reply_parameters?.message_id===501));
   await h.send(h.pm(11,502));await h.send(h.fresh(12,503));
-  assert.equal(h.stubCalls,start+4);
+  assert.equal(h.stubCalls,start+503);
   await h.cold(h.admin(0,"/resume"));h.advance(1000);
   await h.send(h.fresh(11,504));assert.deepEqual(h.forwards(),[504]);
 });
@@ -134,7 +136,9 @@ test("the UTC reset follow-up is exclusive and never reopens the lane on a secon
 test("a new Telegram second rechecks a ban released on another isolate before the hint TTL",async t=>{
   const h=setup(t);await h.send(h.admin(81,"/ban"));h.advance(100);
   await h.send(h.fresh(11,1));const calls=h.stubCalls;
-  await h.send(h.fresh(11,2));assert.equal(h.stubCalls,calls);
+  const ops=h.db.operations;
+  await h.request(h.fresh(11,2));assert.equal(h.stubCalls,calls+1);
+  assert.equal(h.db.operations,ops);
   await h.cold(h.admin(81,"/unban"));await h.cold(h.admin(81,"/trust"));
   h.advance(1000);await h.send(h.fresh(11,3));
   assert.deepEqual(h.forwards(),[3]);

@@ -1,4 +1,5 @@
 import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody} from "./feedback.js";
+import {staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
@@ -194,7 +195,7 @@ export class Engine extends Logic {
         // Keep older or ambiguous submissions on the reconciliation path.
         if(active && x.type==="private" && state.pausedAt>0 && x.sent*1000>=state.pausedAt &&
             x.sent*1000<=now && this.noticeUntil.get("pause:"+x.uid)>now)
-          return new Response(null,{headers:{"X-TP-Paused":state.pausedAt+"/"+now}});
+          return response(200);
         const sig=active || old ? this.db.unseenSignature(x) : undefined;
         if(sig===null) {
           if(!this.running) await this.schedule("repair");
@@ -207,10 +208,7 @@ export class Engine extends Logic {
            x.sent*1000<=state.pausedAt && x.sent*1000>(state.restoredAt||0)) {
           x={...x,pausedReject:true};
         } else if(active) {
-          const reply=this.pauseResponse(x,now,sig);
-          if(x.type==="private" && x.sent && reply.status===200 && state.pausedAt>0)
-            reply.headers.set("X-TP-Paused",state.pausedAt+"/"+now);
-          return reply;
+          return this.pauseResponse(x,now,sig);
         } else if(old) {
           if((x.sent+1)*1000<=state.until) return response(200);
           // Telegram timestamps only identify the second. Never replay an
@@ -262,6 +260,10 @@ export class Engine extends Logic {
           // This immutable album can outlive the short, revocable ban hint.
           if(x.group) media={scope:"group",ms:MEDIA.period};
         }
+        // A closed gate decided this immutable group. Keep the hint scoped
+        // to this sender and group, never to future groups or ordinary text.
+        if(denied==="held" && status.range?.groups && x.group)
+          media={scope:"group",ms:MEDIA.period};
         if(denied==="cooldown") cacheBlock(this.db.cooldowns,x.uid,now+status.wait);
         if(status.queued==="merged") {
           // Same durable row and due time. Never advance an existing retry.
@@ -430,11 +432,12 @@ export class Engine extends Logic {
   async step(row) {
     const db=this.db,x=JSON.parse(row.data);
     const fail=(reason,code)=>db.tx(()=>this.fail(row,x,reason,code));
-    const retry=(seconds,target)=>db.tx(()=>{
+    const retry=(seconds,target,identity=false)=>db.tx(()=>{
       if(target) db.run("INSERT INTO rates VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=max(value,excluded.value),stamp=excluded.stamp",
         "retry:"+target,this.now()+seconds*1000,this.now());
       if(!db.defer(row,seconds*1000)) {
         this.releaseClaim(x,"重试已停止",row.id);
+        if(identity) return staffReport(db,x,"identity",row.id,Math.max(15000,seconds*1000));
         if(x.type==="send") {
           const cause=!x.actor ? "【Telegram 限流】本次未转发。" : "";
           const text=cause+"投递重试已停止，任务 "+row.id+"，请核对后重发。";
@@ -456,7 +459,8 @@ export class Engine extends Logic {
     // Flush only constructs a local send job. Recheck the actor at actual delivery.
     // Share a destination's 429 across ordinary posts and edits. Callback
     // acknowledgements and urgent management controls have separate scopes.
-    const target=x.type==="send" ? (x.actor?x.uid:this.group) :
+    const target=x.type==="staffResult" ? x.actor :
+      x.type==="send" ? (x.actor?x.uid:this.group) :
       x.type==="notice" && x.chat>0 ? x.chat :
       ["receipt","quiz","answered"].includes(x.type) ? x.uid : undefined;
     if(target) {
@@ -495,8 +499,27 @@ export class Engine extends Logic {
     const actor=x.type==="admin" ? x.uid : x.type==="flush" ? 0 : x.actor;
     if(actor) {
       const role=await this.role(actor,protectedCommand(x)?"admin":"ordinary");
-      if(role.retry || role.unknown) return retry(role.retry || 3);
+      if(role.retry || role.unknown) {
+        // A failure notice gets one fresh role check. Do not start another
+        // series of role retries when the original lookup already exhausted.
+        if(x.type==="staffResult") return fail("exhausted");
+        return retry(role.retry || 3,undefined,true);
+      }
       if(!role.ok) return fail("denied",role.issue);
+    }
+    if(x.type==="staffResult") {
+      // A further denial may have joined while awaiting the role check.
+      // Re-read before call() claims the task synchronously for delivery.
+      const live=db.run("SELECT data FROM tasks WHERE id=? AND phase='ready' AND due IS NOT NULL",row.id);
+      if(!live) return;
+      const job=JSON.parse(live.data);
+      if(job.type!=="staffResult" || job.actor!==actor || !actor || job.key!==x.key) return fail("invalid");
+      const r=await this.call("sendMessage",staffBody(job),row,"ordinary",true);
+      if(r.retry) return retry(r.retry,actor);
+      if(!r.ok) return fail(r.unknown?"unknown":"failed",r.issue);
+      if(r.result?.chat?.id!==actor || !Number.isSafeInteger(r.result?.message_id) ||
+        r.result.message_id<=0) return fail("unknown");
+      return db.tx(()=>db.finish(row));
     }
     if(x.type==="staffAlbum") {
       // The role check above applies to this entire immutable batch. A fresh
@@ -700,6 +723,7 @@ export class Engine extends Logic {
     const m=JSON.parse(db.run("SELECT usage FROM config WHERE id=1").usage);
     const day=Math.floor(this.now()/DAY);
     const today=m.day===day;
+    const d=today && m.denials || {};
     const alerts=m.alerts?.day===day ? m.alerts : {};
     const date=new Date(day*DAY).toISOString().slice(0,10);
     return [
@@ -710,6 +734,12 @@ export class Engine extends Logic {
         "（含边缘估算），相册疑似缺项 "+(today?m.mediaClipped||0:0)+"，接口部分成功 "+(today?m.mediaPartial||0:0),
       "拒绝提示入队 "+(today?m.rejectionsSent||0:0)+" / "+feedbackLimit(db)+"（常规池）",
       "首次提示补充池 "+(today?m.firstAlerts||0:0)+" / "+firstLimit(db)+"，未完成通知 "+(today?m.unreported||0:0),
+      "私聊拒绝（已登记） · 超速 "+(d.limited||0)+"，窗口 "+(d.window||0)+"，暂存满 "+(d.full||0)+
+        "，相册 "+(d.album||0)+"，媒体日限 "+(d.daily||0)+"，封禁 "+(d.banned||0)+
+        "，暂停 "+((d.muted||0)+(d.pause||0))+"，关闭 "+(d.closed||0)+"，待核对 "+(d.blocked||0)+
+        "，积压 "+(d.backlog||0)+"，验证 "+((d.quizWait||0)+(d.cooldown||0))+"，迟到或边界 "+((d.boundary||0)+(d.late||0)),
+      "管理限流 "+(today?m.staffLimited||0:0)+"，管理任务失败 "+(today?m.staffFailed||0:0)+
+        "，管理提醒未完成 "+(today?m.staffUnreported||0:0),
       "拒绝未提示 "+(today?m.denialSkipped||0:0)+"（DO 因额度或节流跳过）",
       "API 普通上限 "+apiCeiling(db.limits)+"，结果预留 "+(apiCeiling(db.limits,"outcome")-apiCeiling(db.limits))+
         "，管理预留 "+(db.limits.api-apiCeiling(db.limits,"outcome")),
@@ -769,6 +799,16 @@ export class Engine extends Logic {
       m.mediaPartial=(m.mediaPartial||0)+1;
     }
     this.db.finish(row,reason,code);
+    if(reason==="expired") {
+      // The sending phase was handled first. These jobs never reached the API.
+      this.releaseClaim(x,"任务已过期",row.id);
+      if(x.type==="admin" || x.actor) return staffReport(this.db,x,"expired",row.id);
+      if(x.type==="send" || x.type==="flush" || (x.type==="private" && !x.start)) {
+        const ids=x.ids||[x.mid];
+        outcome(this.db,x.uid,"【未转发】任务已过期，本批 "+ids.length+" 项已取消。任务 "+row.id,Math.min(...ids));
+      }
+      return;
+    }
     // Don't treat an ambiguous create as safe to repeat. The ticket is the topic suffix.
     if(reason!=="unknown" || x.type!=="create") this.releaseClaim(x,undefined,row.id);
     else {

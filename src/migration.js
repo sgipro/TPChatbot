@@ -57,7 +57,8 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
   };
   bot.restoring=true;
   try {
-    const issue=await inspectBot(bot,call);
+    const identity={};
+    const issue=await inspectBot(bot,call,identity);
     if(issue) return [describe(issue),403];
     const admin=await call("getChatMember",{chat_id:bot.group,user_id:stop.uid});
     if(!admin.ok || admin.result?.user?.id!==stop.uid ||
@@ -105,7 +106,7 @@ export async function migrate(bot,{id,target,newBot,issued},setup,hook) {
         delete m.alerts.offlineAdmin;
       }
       delete m.alertDay;
-      delete m.botName;
+      m.botName=identity.username;
       delete m.menu;
       delete m.diagnostic;
       delete m.shutdownRequest;

@@ -140,17 +140,15 @@ function policyHit(cache,item,update,now) {
   const bound=cache.windows?.get(item.uid);
   if(bound && !item.group && !item.recipient && item.sent>=bound.from && item.sent<bound.end &&
      item.sent*1000<=now && now<bound.end*1000 && !(cache.intake.uncertain.get(update)>now)) return true;
-  const second=cache.paused?.get(item.uid);
-  return second && second===item.sent && now<(second+1)*1000 &&
-    !(cache.intake.uncertain.get(update)>now);
+  // A concurrent resume can change the required reply within this second.
+  return false;
 }
 
 function policyHints(cache,item,headers,now,epoch) {
   if(item.type==="admin" && (item.cmd==="/pause" || item.cmd==="/resume")) {
-    cache.paused?.clear();
     cache.windows?.clear();
     cache.hintsEpoch++;
-  } else if(item.type==="diagnose" && item.help) {
+  } else if(item.type==="diagnose") {
     // /help can refresh the bot username. Ignore late stale responses too.
     cache.others?.clear();
     cache.hintsEpoch++;
@@ -167,14 +165,6 @@ function policyHints(cache,item,headers,now,epoch) {
       const [from,end]=window.split("/").map(Number);
       if(from>0 && from<end && end-from<=3600 && from*1000<=Date.now()+1000 && now<end*1000)
         cacheBlock(cache.windows??=new Map(),item.uid,{from,end});
-    }
-    const hint=headers.get("X-TP-Paused");
-    if(hint && item.sent && /^\d{1,16}\/\d{1,16}$/.test(hint)) {
-      const [start,observed]=hint.split("/").map(Number), sent=item.sent*1000;
-      // Limit repeated reminders only within this sender's confirmed
-      // pause second. A missing timestamp or an ambiguous boundary goes back to the DO.
-      if(start>0 && start<=sent && sent<observed && observed<=Date.now()+1000 && now<sent+1000)
-        cacheBlock(cache.paused??=new Map(),item.uid,item.sent);
     }
   }
 }
@@ -226,7 +216,7 @@ export async function webhook(request, env, ctx) {
     // dated messages never extend that hint into a new Telegram second.
     const revocable=cache.bans.get(item.uid);
     const cooling=item.type==="private" && cache.cooldowns.get(item.uid);
-    const confirmed=hint=>hint?.until>now && (!item.sent || item.sent*1000<hint.at);
+    const confirmed=hint=>hint?.until>now && (!item.sent || (item.sent+1)*1000<=hint.at);
     if(confirmed(cooling) ||
        (personal && (confirmed(revocable) || cache.buckets.get("mute:"+item.uid)>now)) ||
        (bucket && cache.buckets.get(bucket)>now) || mediaBlock(cache.buckets,item,now)) {

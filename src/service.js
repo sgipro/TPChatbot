@@ -8,7 +8,7 @@ export const paused = (state,now) => state.until===-1 || state.until>now;
 export function business(x) {
   if(x.type==="admin") return !x.cmd && !x.event;
   if(x.type==="notice") return x.chat>0;
-  return !["remove","topic","receipt"].includes(x.type);
+  return !["remove","topic","receipt","staffResult"].includes(x.type);
 }
 
 // The last accepted command wins even when an older role check or reply retries.

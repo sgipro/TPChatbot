@@ -63,8 +63,10 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
     } else text+=reasons[reason]||"媒体超限。";
   }
   const album=!!x.group && kind!=="banned";
-  if(limit?.window) category="window:"+limit.window+(album?":album":"");
+  if(limit?.window) category=album?"window:album":"window";
   const m=db.meter;
+  const counts=m.denials??={};
+  counts[kind]=(counts[kind]||0)+1;
   // Each user gets an independent first warning. Reserve separate space for
   // moderation, final outcomes and first contacts after the normal pool fills.
   const skip=()=>{m.denialSkipped=(m.denialSkipped||0)+1;return false;};
@@ -102,7 +104,8 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
   // Check before spending either bucket. All operations share the admission transaction.
   if(first && ((m.firstAlerts||0)>=firstLimit(db) || !db.take(firstKey,1,86400000,null,true))) return skip();
   let delay=kind==="backlog"?400:0;
-  const reserve=kind==="limited" || kind==="backlog" || kind==="album" ? ms=>{delay=Math.max(delay,ms);} : undefined;
+  const reserve=["limited","backlog","album","window","full","boundary","late"].includes(kind)
+    ? ms=>{delay=Math.max(delay,ms);} : undefined;
   if(!db.take("ack:"+kind+":"+x.uid,capacity,period,null,false,reserve)) return skip();
   if(first) {
     db.take(firstKey,1,86400000);
@@ -144,6 +147,7 @@ export function receiptBody(x,now,current) {
       if(current?.retryAt>Math.max(now,until)) text+="请 "+duration(current.retryAt-now)+"后重发。";
     } else {
       const ms=(current?.retryAt??x.retryAt)-now;
+      if(x.kind==="window" && ms<=0) text=x.album?"【相册限流】当时超限，未转发。":"【限流】当时超限，未转发。";
       const verb=x.album?"核对并只补发缺项":x.kind==="quizWait"?"重试":"重发";
       text+="请"+(ms>0?" "+duration(ms)+"后":"")+verb+"。";
       if(x.kind==="window" && ms>10000) text+="等待期间不接收新消息。";

@@ -7,11 +7,13 @@ const error=(r,fallback)=>r.retry?"E210":r.unknown||r.blocked?"E209":
   r.issue && r.issue!=="E208"?r.issue:fallback;
 
 // Three read-only calls. A missing chat is not proof that its ID changed.
-export async function inspectBot(bot,call) {
+export async function inspectBot(bot,call,identity={}) {
   const me=await call("getMe",{});
   if(!me.ok) return error(me,"E110");
   if(me.result?.is_bot!==true || !Number.isSafeInteger(me.result.id)) return "E209";
   if(String(me.result.id)!==bot.env.BOT_TOKEN.split(":")[0]) return "E109";
+  if(typeof me.result.username==="string" && /^[a-zA-Z0-9_]{5,32}$/.test(me.result.username))
+    identity.username=me.result.username.toLowerCase();
   const group={chat_id:bot.group};
   const chat=await call("getChat",group);
   if(!chat.ok) return error(chat,"E103");
@@ -26,8 +28,8 @@ export async function inspectBot(bot,call) {
 }
 
 // Verify the whole whitelist with one request regardless of its size.
-export async function preflight(bot,call) {
-  const issue=await inspectBot(bot,call);
+export async function preflight(bot,call,identity) {
+  const issue=await inspectBot(bot,call,identity);
   if(issue) return issue;
   const list=await call("getChatAdministrators",{chat_id:bot.group});
   if(!list.ok) return error(list,"E107");
@@ -141,7 +143,8 @@ export function diagnose(bot,x) {
         db.tx(()=>db.run("INSERT OR REPLACE INTO rates(id,value,stamp) VALUES(?,?,?)",card,mid,now));
       return;
     }
-    let issue=mismatch || await inspectBot(bot,call);
+    const identity={};
+    let issue=mismatch || await inspectBot(bot,call,identity);
     if(!issue) {
       const info=await call("getWebhookInfo",{});
       if(!info.ok) issue=error(info,"E209");
@@ -151,6 +154,8 @@ export function diagnose(bot,x) {
     const m=JSON.parse(current.usage);
     if(current.scope!==cfg.scope || m.service?.offline || m[key]?.update!==x.update ||
        bot.now()-now>=60000) return;
+    if(!issue && identity.username && m.botName!==identity.username)
+      db.tx(usage=>{usage.botName=identity.username;});
     const text=["TPChatbot 私聊诊断",issue?describe(issue):
       "机器人身份、管理群、管理话题权限、当前管理员和 Webhook 地址均已核对。",
       failure(db,x.task,state,bot.now())].join("\n");

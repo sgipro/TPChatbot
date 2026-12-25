@@ -252,6 +252,7 @@ async function install(bot,request) {
   },false,scope,true);
   bot.installStatus=null;
   if (rejected) return rejected;
+  const identity={};
   function finish(phase,delay=0,expected=db.scope) {
     db.tx(m=>{
       const s=m.setup;
@@ -259,7 +260,10 @@ async function install(bot,request) {
       if (phase==="retry") db.run("DELETE FROM used_setup_keys WHERE digest=?",key);
       s.phase=phase;
       s.next=Math.max(s.next,bot.now()+delay);
-      if (phase==="done") s.day=Math.floor(bot.now()/86400000);
+      if (phase==="done") {
+        s.day=Math.floor(bot.now()/86400000);
+        if(identity.username) m.botName=identity.username;
+      }
     },false,expected,true);
     bot.installStatus=null;
   }
@@ -269,7 +273,7 @@ async function install(bot,request) {
       const r=await bot.api(env,method,body);
       if(r.retry) delay=r.retry*1000;
       return r;
-    });
+    },identity);
   } catch { issue="E209"; }
   if(issue) {
     finish("retry",delay,scope);
@@ -282,6 +286,7 @@ async function install(bot,request) {
       if(!m.provisional || m.service?.offline || m.setup?.key!==key ||
          m.setup.issued!==issued || m.setup.phase!=="claimed") throw Error("installation changed");
       if(scope!==db.scope) db.run("UPDATE config SET scope=? WHERE id=1",db.scope);
+      if(identity.username) m.botName=identity.username;
       delete m.provisional;
     },false,scope,true);
   }

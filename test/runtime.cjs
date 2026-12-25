@@ -25,7 +25,7 @@ async function main() {
       if(method==="setWebhook") currentURL=body.url;
       if(method==="deleteWebhook") currentURL="";
       const result=["setMyCommands","setWebhook","deleteWebhook","answerCallbackQuery","closeForumTopic","reopenForumTopic"].includes(method)?true:
-        method==="getMe"?{id:url.pathname.startsWith("/bot777:")?777:555,is_bot:true,username:"DemoTestBot"}:
+        method==="getMe"?{id:url.pathname.startsWith("/bot777:")?777:555,is_bot:true,username:url.pathname.startsWith("/bot777:")?"NextTestBot":"DemoTestBot"}:
         method==="getChatAdministrators"?[{user:{id:33,is_bot:false},status:"creator"}]:
         method==="getChat"?{id:-100123,type:"supergroup",is_forum:true}:
         method==="getChatMember"?{user:{id:body.user_id},status:"administrator",can_manage_topics:true}:
@@ -104,7 +104,7 @@ async function main() {
     for(let i=0;i<120&&!calls.some(c=>c[0]==="forwardMessages");i++) await wait(50);
     assert.deepEqual(calls.find(c=>c[0]==="forwardMessages")?.[1].message_ids,[8,9]);
     const usage=mid=>send({update_id:mid,message:{message_id:mid,chat:{id:-100123,type:"supergroup"},
-      from:{id:33},text:"/usage"}});
+      from:{id:33},text:"/usage@DemoTestBot"}});
     assert.equal((await usage(10)).status,200);
     assert.equal((await usage(11)).status,200);
     const reports=()=>calls.filter(([method,b])=>method==="sendMessage" && b.text?.includes("TPChatbot"));
@@ -113,7 +113,7 @@ async function main() {
     assert.equal(reports()[0][1].chat_id,-100123);
     assert.match(reports()[0][1].text,/私聊媒体 2 \/ 800 项，含相册 1 组/);
     assert.equal(calls.filter(([method])=>method==="getChatMember").length,1);
-    console.log("PASS workerd: admin usage report, live role check and rate limit");
+    console.log("PASS workerd: addressed usage after installation, live role check and rate limit");
     const control=async(mid,text,expected)=>{
       const before=calls.length;
       assert.equal((await send({update_id:mid,message:{message_id:mid,chat:{id:-100123,type:"supergroup"},
@@ -207,7 +207,8 @@ async function main() {
     console.log("PASS workerd: same SQLite DO across bot change, one-time registration, new quiz and old key rejected");
     const adminPrivate=(mid,text)=>send({update_id:mid,message:{message_id:mid,date:Math.floor(Date.now()/1000),
       chat:{id:33,type:"private"},from:{id:33},text}},newSecret);
-    assert.equal((await adminPrivate(40,"/help")).status,200);
+    assert.equal((await adminPrivate(39,"/help@DemoTestBot")).status,200);
+    assert.equal((await adminPrivate(40,"/help@NextTestBot")).status,200);
     await waitFor(()=>calls.some(([,b])=>b.chat_id===33 && b.text?.includes("管理员指令")));
     assert.deepEqual(calls.filter(([m])=>m==="setMyCommands").map(([,b])=>b.scope.type),["chat","chat_member"]);
     assert.equal((await adminPrivate(41,"/diagnose")).status,200);
