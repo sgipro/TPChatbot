@@ -102,18 +102,36 @@ export function restrictionAt(u,sent,now) {
   if(!u || !sent) return;
   const cooldown=u.cooldown<=now ? u.cooldown||0 : 0;
   const end=Math.max(u.rejectBefore||0,cooldown);
-  if(sent*1000>=end) return;
-  if(u.restrictedAt>0 && sent*1000>u.restrictedAt && (sent+1)*1000<=u.rejectBefore)
+  const at=sent*1000;
+  if(at>=end) return;
+  const next=at+1000;
+  if(u.restrictedAt>0 && at>u.restrictedAt && next<=u.rejectBefore)
     return [u.restrictedAt,u.rejectBefore,u.restrictionKind];
-  if(u.cooledAt>0 && sent*1000>u.cooledAt && (sent+1)*1000<=cooldown)
+  if(u.cooledAt>0 && at>u.cooledAt && next<=cooldown)
     return [u.cooledAt,cooldown,"cooldown"];
-  return u.restrictions?.findLast(([a,b])=>sent*1000>a && (sent+1)*1000<=b) || "boundary";
+  // Preserve the start second and a partial recovery second, even after
+  // another cycle. A cutoff alone says nothing about the sender's status.
+  const overlaps=(a,b)=>(a>=at && a<next) || (b>at && b<next);
+  let boundary=overlaps(u.restrictedAt,u.rejectBefore) || (cooldown && overlaps(u.cooledAt,cooldown));
+  // Use the earliest applicable cutoff so a newer ban cannot erase
+  // evidence that a refusal already applied before a subsequent pause.
+  let cutoff=end;
+  if(u.rejectBefore>=next)cutoff=Math.min(cutoff,u.rejectBefore);
+  if(cooldown>=next)cutoff=Math.min(cutoff,cooldown);
+  const archive=u.restrictions;
+  for(let i=(archive?.length||0)-1;i>=0;i--) {
+    const [a,b]=archive[i];
+    if(at>a && next<=b)return archive[i];
+    if(overlaps(a,b))boundary=true;
+    if(b>=next && b<cutoff)cutoff=b;
+  }
+  return boundary || end>now ? "boundary" : {cutoff};
 }
 
 // Within the existing admission budget, reserve headroom for live traffic.
 // Charge actual intake writes plus config and a margin for each new receipt.
-// Never infer a refusal from exhaustion alone. Only proven historical
-// intervals after the identity check qualify, excluding partial seconds.
+// Only final rejections after the identity and transition checks qualify.
+// For a pre-cutoff message the decision covers just its own complete second.
 const HISTORY_COST=12800, LIVE_HEADROOM=4096;
 export function historyNotice(db,x,reason,from,end,ceiling) {
   if(!(from>0 && x.sent>=from && x.sent<end && end*1000<=db.now())) return;
@@ -125,7 +143,10 @@ export function historyNotice(db,x,reason,from,end,ceiling) {
     m.historyThrough=(m.day+1)*86400;
     return "stop";
   }
-  const key="history:"+db.seenPrefix+x.uid+":"+reason+":"+from+":"+end;
+  // A later ban must not reset a prior-message cap. Bucket by original
+  // send day, not arrival day or a moving cutoff. Never use it for admission.
+  const bucket=reason==="prior" ? Math.floor(x.sent/86400) : from+":"+end;
+  const key="history:"+db.seenPrefix+x.uid+":"+reason+":"+bucket;
   const n=db.run("SELECT value FROM rates WHERE id=?",key)?.value||0;
   if(n>=32) return "held";
   const before=m.write;

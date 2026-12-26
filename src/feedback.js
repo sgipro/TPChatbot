@@ -82,7 +82,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit,historyLast) 
       job.lastMid=x.mid;
       if(kind==="muted" || job.kind!=="muted") {
         // Never describe mixed denials as a single media-specific failure.
-        if(kind==="late" && job.text!==text) {
+        if((kind==="late" || kind==="boundary") && job.text!==text) {
           job.text="【未转发】消息延迟到达，请核对后补发。";
         } else if(kind==="full" && (album || job.album)) {
           job.text="【未转发】暂存已满，请先完成验证或等待处理。";
@@ -162,7 +162,8 @@ export function receiptBody(x,now,current) {
   else if(x.kind==="daily" && current?.dayChanged) text="【未转发】当时媒体额度已满，请核对后补发。";
   else supplement=x.album && !text.includes("补发");
   if(supplement) text+="请核对相册，只补发缺项。";
-  if(x.historyLast) text+="同一受限时段的后续迟到消息不再逐条提醒。";
+  if(x.historyLast) text+=x.kind==="boundary" ? "同一发送日的此类旧消息不再逐条提醒。" :
+    "同一受限时段的后续迟到消息不再逐条提醒。";
   const refs=x.count>x.refs?.length?"首末编号 "+x.mid+"、"+x.lastMid:"消息编号 "+x.refs?.join("、");
   const suffix=x.count>1?"合计 "+x.count+" 条（"+refs+"）。":"";
   return {chat_id:x.uid,...quote(x.mid),disable_notification:true,text:text+suffix};

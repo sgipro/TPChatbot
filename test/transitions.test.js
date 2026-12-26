@@ -451,3 +451,118 @@ test("expired cooldown retains earlier ban before the next quiz succeeds",async 
   await h.tick(301000);h.restart();await h.cold(old);
   assert.match(h.notes().at(-1).text,/发送时已被封禁/);assert.deepEqual(h.sent(),[]);
 });
+
+async function banCycle(h) {
+  await h.tick(2200);await h.send(h.admin(81,"/ban"));
+  await h.tick(2300);await h.send(h.admin(81,"/unban"));
+  await h.send(h.admin(81,"/trust"));await h.tick(2000);
+}
+
+for(const mode of ["before","gap","cooldown"])test("stale cutoff has bounded, accurate receipts: "+mode,async t=>{
+  const h=setup(t);
+  if(mode==="gap")await banCycle(h);
+  const delivered=h.fresh(99);
+  await h.send(delivered);
+  const old=Array.from({length:35},(_,i)=>h.fresh(100+i));
+  if(mode==="cooldown") {
+    await h.tick(2100);
+    h.db.tx(()=>{
+      const u=h.db.user(11);u.cooledAt=h.now();u.cooldown=h.now()+60000;h.db.save(u);
+    });
+    await h.tick(62000);
+  } else await banCycle(h);
+  h.calls.length=0;h.restart();
+  await h.cold(delivered);
+  await Promise.all([h.cold(old[0]),h.cold(old[0])]);
+  assert.equal(h.notes().length,1);
+  assert.equal(h.notes()[0].reply_parameters.message_id,100);
+  assert.equal(h.notes()[0].text,"【未转发】接收状态已变更，请核对后补发。");
+  for(const x of old.slice(1,32))await h.cold(x);
+  await h.tick(62000);
+  assert.equal(h.notes().length,2);
+  assert.match(h.notes()[1].text,/不再逐条提醒/);
+  assert.ok(h.notes()[1].text.includes(old.slice(1,32).map(p=>p.message.message_id).join("、")));
+  assert.doesNotMatch(h.notes()[1].text,/99|132|封禁|冷却/);
+  assert.ok(h.meta().historyCost>0 && h.meta().historyCost<=12800);
+  await h.cold(old[32]);await h.send(h.fresh(150));await banCycle(h);
+  await h.send(h.admin(0,"/pause"));await h.tick(2200);await h.send(h.admin(0,"/resume"));await h.tick(2200);
+  // The latest cutoff now follows the pause, but a prior one predates it.
+  await banCycle(h);
+  await h.tick(86400000-h.now()%86400000+1100);h.restart();
+  const write=h.meta().write,notes=h.notes().length;
+  for(const p of [old[0],...old.slice(32)])assert.equal((await h.cold(p)).status,200);
+  assert.equal(h.meta().write,write);assert.equal(h.notes().length,notes);
+  await h.send(h.fresh(151));assert.deepEqual(h.sent(),[150,151]);
+});
+
+test("history cutoff never consumes transition seconds, new updates or uncertain confirmations",async t=>{
+  const h=setup(t);h.seed(12,82);
+  const old=h.fresh(11),other=h.fresh(12,"old");
+  await h.tick(2100);
+  const start=h.fresh(13);await h.send(h.admin(81,"/ban"));
+  await h.tick(2100);const end=h.fresh(14);await h.send(h.admin(81,"/unban"));
+  await h.send(h.admin(81,"/trust"));await banCycle(h);
+  h.calls.length=0;
+  h.db.tx(m=>{m.historyCost=12800;});
+  await h.cold(old);assert.ok(h.meta().historyThrough);
+  h.restart();const write=h.meta().write;
+  const inspect=p=>h.bot.accept({type:"private",uid:11,botId:"555",update:p.update_id,
+    mid:p.message.message_id,sent:p.message.date,edge:{inspect:true}});
+  assert.equal((await inspect(other)).status,503);
+  assert.equal((await h.cold(other)).status,200);
+  assert.equal(h.meta().write,write);
+  for(const p of [start,end]){
+    await h.cold(p);await h.tick(62000);
+    assert.equal(h.notes().at(-1).reply_parameters.message_id,p.message.message_id);
+  }
+  assert.equal(h.notes().length,2);
+  const live=h.fresh(15);
+  await h.send(live);assert.equal((await inspect(live)).status,200);
+  await h.send(h.fresh(16,"",12));assert.deepEqual(h.sent(),[15,16]);
+});
+
+test("prior album rejection rolls back all charges, markers and reminders on error",async t=>{
+  const h=setup(t);
+  const old=h.fresh(51,"old"),part=h.fresh(52,"old");
+  await banCycle(h);h.calls.length=0;
+  const push=h.db.push;
+  h.db.push=()=>{throw Error("rollback");};
+  assert.equal(await h.send(old),503);h.db.push=push;
+  assert.equal(h.db.run("SELECT value FROM rates WHERE id LIKE 'history:%' OR id LIKE 'reject:%'"),undefined);
+  assert.equal(h.meta().historyCost||0,0);
+  h.restart();await h.cold(old);await h.cold(part);await h.cold(old);
+  assert.ok(h.meta().historyCost>0);
+  assert.equal(h.notes().length,1);assert.equal(h.notes()[0].reply_parameters.message_id,51);
+  await h.send(h.fresh(53,"new"));await h.tick(6000);
+  assert.deepEqual(h.sent(),[53]);
+});
+
+test("a later cutoff cannot silently acknowledge an unresolved pre-pause message",async t=>{
+  const h=setup(t);
+  const p=h.fresh(77);
+  await h.tick(2200);await h.send(h.admin(0,"/pause"));
+  await h.tick(2200);await h.send(h.admin(0,"/resume"));
+  await banCycle(h);h.calls.length=0;
+  h.db.tx(m=>{m.historyCost=12800;m.rejectionsSent=200;m.firstAlerts=50;});
+  assert.equal((await h.cold(p)).status,503);
+  assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",p.update_id),undefined);
+  h.db.tx(m=>{m.firstAlerts=0;});
+  h.restart();assert.equal((await h.cold(p)).status,200);
+  await h.cold(p);assert.equal(h.notes().length,1);
+  assert.match(h.notes()[0].text,/未转发.*暂停/);
+  assert.deepEqual(h.sent(),[]);
+});
+
+test("mixed cutoff and transition reminders never claim a ban or include accepted IDs",async t=>{
+  const h=setup(t);
+  const older=h.fresh(41),other=h.fresh(42);
+  await h.tick(2100);await h.send(h.admin(81,"/ban"));
+  await h.tick(2100);const edge=h.fresh(43);
+  await h.send(h.admin(81,"/unban"));await h.send(h.admin(81,"/trust"));
+  await h.tick(2100);h.calls.length=0;
+  await h.cold(older);await h.cold(other);await h.send(h.fresh(44));await h.cold(edge);
+  await h.tick(62000);
+  assert.deepEqual(h.sent(),[44]);assert.equal(h.notes().length,2);
+  assert.match(h.notes()[1].text,/未转发.*核对后补发.*42、43/);
+  assert.doesNotMatch(h.notes()[1].text,/封禁|冷却|44/);
+});

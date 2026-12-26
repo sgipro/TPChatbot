@@ -86,11 +86,85 @@ export class Load extends DurableObject {
       registered:this.previous?.denials?.late,cost:this.previous?.historyCost,
       secondLate:m.denials?.late||0,forwards:this.forwards});
   }
+  async run(x) {
+    const r=await this.bot.accept({...x,botId:"555"});
+    await Promise.all(this.jobs.splice(0));
+    if(this.bot.db.due()<=this.clock)await this.bot.drain();
+    if(r.status!==200)throw Error("Unexpected "+r.status+" for "+x.mid);
+  }
+  async control(mode,k) {
+    if(k===201)this.bot.db.tx(()=>{
+      for(const uid of [11,12])this.bot.db.save({uid,thread:uid+80,epoch:1,verified:"trusted",ban:false,closed:false,albums:{},pending:[]});
+    });
+    if(mode!=="/cooldown") {
+      let cmd;
+      if(k===1850 || (mode!=="/before" && k===300))cmd="/ban";
+      if(k===1910 || (mode!=="/before" && k===(mode==="/inside"?1820:400)))cmd="/unban";
+      if(k===1920)cmd="/trust";
+      if(cmd)await this.run({type:"admin",uid:33,thread:91,cmd,mid:k,update:100000+k,sent:Math.floor(this.clock/1000)});
+    } else if(k===1850) {
+      const send=async p=>{
+        await this.run({...p,sent:Math.floor(this.clock/1000)});
+        this.clock+=1200;
+      };
+      await send({type:"admin",uid:33,thread:91,cmd:"/reset",mid:1850,update:90001});
+      await send({type:"private",uid:11,mid:30005,update:90002});
+      const q=this.bot.db.user(11).challenge;
+      for(let i=0;i<3;i++)await send({type:"answer",uid:11,mid:q.mid,choice:(q.correct+1)%4,token:q.token,cb:String(99001+i),update:99001+i});
+      if(!this.bot.db.user(11).cooldown)throw Error("no cooldown");
+    }
+  }
+  async replay(mode) {
+    const db=this.bot.db;
+    const stats=()=>JSON.parse(db.run("SELECT usage FROM config").usage);
+    if(!this.seq) {
+      this.seq=0;
+      this.prior=stats();
+      const u=db.user(11);
+      // Original sends span seconds 15030..42000 of day three.
+      const first=this.start+2*DAY+15030000,last=first+899*30000;
+      const prior=u.restrictions?.[0];
+      if(mode==="/cooldown" ? !(u.cooledAt>last && u.cooldown<=this.clock) :
+        u.ban || u.verified!=="trusted" || !(u.restrictedAt>last) ||
+        (mode==="/inside" && !(prior?.[0]<first && prior[1]>last)) ||
+        (mode==="/gap" && !(prior?.[1]<first)) || (mode==="/before" && prior))
+        throw Error("Bad interval fixture "+mode);
+    }
+    for(let j=0;j<100;j++) {
+      const n=++this.seq,mid=20000+n;
+      await this.run({type:"private",uid:11,mid,update:mid,sent:(this.start+2*DAY)/1000+15000+30*n});
+      this.clock+=500;
+    }
+    if(this.seq<900)return Response.json({step:this.seq});
+    const end=stats();
+    if(end.pending || end.received!==this.prior.received || end.api!==this.prior.api)
+      throw Error("Historical messages consumed live admissions or queued work");
+    const write=end.write;
+    const x={type:"private",uid:12,mid:32000,update:32000,sent:Math.floor(this.clock/1000)};
+    await this.run(x);
+    const live=this.forwards.slice();
+    this.bot=this.restart();
+    this.clock+=10000;
+    await this.run(x);
+    this.clock=this.start+3*DAY+2100;
+    this.bot=this.restart();
+    await this.run(x);
+    this.clock+=5000;
+    await this.run(x);
+    return Response.json({seq:this.seq,prior:this.prior.write,write,live,final:this.forwards,pending:stats().pending});
+  }
   async fetch(req){
     const mode=new URL(req.url).pathname;
-    if(mode!=="/load") return this.history(mode);
-    for(let j=0;j<96;j++){
+    const recovered=["/before","/gap","/cooldown","/inside"].includes(mode);
+    if(!recovered && mode!=="/load") return this.history(mode);
+    if(!this.id)this.start=this.clock;
+    // Reach the last 4,096 rows of headroom by normal traffic, never by
+    // seeding usage counters. Leave enough daily admissions for live users.
+    const dayThree=2*2880,stop=dayThree+1968;
+    if(recovered && this.id===stop)return this.replay(mode);
+    for(let j=0;j<96 && (!recovered || this.id<stop);j++){
       const n=++this.id;
+      if(recovered && n>dayThree)await this.control(mode,n-dayThree);
       const msg={type:"private",uid:n+100,mid:n,update:n,botId:"555",sent:Math.floor(this.clock/1000)};
       let res=await this.bot.accept({...msg});
       // Daily backoff includes a one-second safety margin. Retry that same
@@ -133,6 +207,21 @@ async function main(){
       assert.ok(stats.write<59280);
       assert.equal(Object.values(stats.kinds).reduce((a,b)=>a+b,0),stats.write);
       console.log("PASS day",day,stats);
+    }
+    for(const mode of ["before","gap","cooldown","inside"]) {
+      let stats;
+      for(let i=0;i<100 && stats?.seq!==900;i++) {
+        const res=await mf.dispatchFetch("https://example.invalid/"+mode);
+        if(!res.ok)throw Error((await res.text()).slice(0,300));
+        stats=await res.json();
+      }
+      assert.equal(stats.seq,900);
+      assert.ok(stats.prior>=59280-4096 && stats.write<59280);
+      assert.ok(stats.write>=stats.prior && stats.write-stats.prior<=10);
+      assert.deepEqual(stats.live,[[12,32000]]);
+      assert.deepEqual(stats.final,stats.live);
+      assert.equal(stats.pending,0);
+      console.log("PASS 900 delayed near write guard",mode,stats);
     }
     for(const mode of ["pause","closed","many","cycles"]){
       let stats;

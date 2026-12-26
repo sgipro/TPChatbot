@@ -413,6 +413,12 @@ export class Store {
           if(closure)
             return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。",
               Array.isArray(closure) && historical("closed",closure[0]+1,closure[1]-1));
+          // An older, completed cutoff is final even across a later pause
+          // or ban. A pre-pause submission without that proof still needs
+          // the normal notification transaction below.
+          if(restriction?.cutoff && (!x.pausedReject || restriction.cutoff<=m.service?.pausedAt))
+            return deny("boundary","【未转发】接收状态已变更，请核对后补发。",
+              historical("prior",x.sent,x.sent+1));
           if(user?.ban) return deny("banned");
           if(x.pausedReject) {
             const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
