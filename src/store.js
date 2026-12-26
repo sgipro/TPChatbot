@@ -1,5 +1,5 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {covers,rememberWait,shortenWait} from "./denials.js";
+import {duringClosure,covers,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
@@ -102,7 +102,7 @@ export class Store {
   // One serialized SQL accounting record per bot. Allow a reserve for draining and GC.
   // These are local circuit breakers; only the provider enforces account-wide quotas.
   // Explicit scopes are limited to setup, migration and diagnostic accounting.
-  tx(fn,ingress=false,expectedScope=this.scope,preflight=false) {
+  tx(fn,ingress=false,expectedScope=this.scope,preflight=false,category="other") {
     let idle,folded=0;
     const committed=this.ctx.storage.transactionSync(()=>{
       const cfg=this.run("SELECT * FROM config WHERE id=1");
@@ -110,7 +110,7 @@ export class Store {
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
       if(m.day!==day) Object.assign(m,{day,alerts:undefined,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
         rejectionsSent:0,firstAlerts:0,denialSkipped:0,unreported:0,denials:undefined,
-        staffLimited:0,staffFailed:0,staffReports:0,staffUnreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
+        staffCancelled:0,controlDrops:0,writeKinds:undefined,staffLimited:0,staffFailed:0,staffReports:0,staffUnreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
       m.reserved??=(m.controls||0)+(m.resumes||0);
       delete m.controls;
@@ -136,6 +136,8 @@ export class Store {
         if(folded) m.mediaRejected=(m.mediaRejected||0)+folded;
         m.read++;
         m.write+=2;
+        const kinds=m.writeKinds??={};
+        kinds[category]=(kinds[category]||0)+m.write-beforeWrite;
         this.operations++;
         this.sql.exec("UPDATE config SET usage=? WHERE id=1",encode(m));
         this.outsideReads-=extra;
@@ -150,13 +152,19 @@ export class Store {
   }
 
   // Token buckets with fractional refill, all updates in the same SQLite transaction.
-  take(key,capacity,period,onWait,checkOnly=false,reserve) {
+  delivery(fn) {
+    return this.tx(fn,false,this.scope,false,"delivery");
+  }
+
+  take(key,capacity,period,onWait,checkOnly=false,reserve,quizOwner) {
     const now=this.now();
     // Shared counters change on many tasks. Store them in the
     // existing budget commit. Seed from old rates exactly once on upgrade.
     const shared=key==="out" || key==="global" || key==="pauseOut" || key==="feedbackOut";
     const buckets=shared ? (this.meter.buckets??={}) : null;
-    const r=buckets?.[key] ?? this.run("SELECT value,stamp FROM rates WHERE id=?",key);
+    // Fold the quiz bucket into the same atomic user save as the challenge.
+    // On upgrade consume the remaining tokens from the old row once.
+    const r=quizOwner?.quizBudget ?? buckets?.[key] ?? this.run("SELECT value,stamp FROM rates WHERE id=?",key);
     const left=r ? Math.min(capacity,r.value+Math.max(0,now-r.stamp)*capacity/period) : capacity;
     // A pending summary may book the next refill, never a second one.
     if(left<1 && reserve && left>=0) reserve(Math.ceil((1-left)*period/capacity));
@@ -167,7 +175,8 @@ export class Store {
     const remaining=left-1;
     if(remaining<1 && onWait) onWait(Math.ceil((1-remaining)*period/capacity));
     if(checkOnly) return true;
-    if(shared) buckets[key]={value:remaining,stamp:now};
+    if(quizOwner) quizOwner.quizBudget={value:remaining,stamp:now};
+    else if(shared) buckets[key]={value:remaining,stamp:now};
     else this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
       key,remaining,now);
     return true;
@@ -367,6 +376,8 @@ export class Store {
         if(x.pausedReject) {
           if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now() || this.quiet(x.uid))
             return "limited";
+          if(x.pausedReject==="late")
+            return deny("late","【未转发】发送时服务暂停，请核对后补发。");
           const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
           if(!r.queued) throw new BudgetError(false,60000,"notice");
           return r;
@@ -378,7 +389,8 @@ export class Store {
             const start=end===pastCooldown?user?.cooledAt:user?.restrictedAt;
             if((x.sent+1)*1000>end || !start || x.sent*1000<=start)
               return deny("boundary","【未转发】接收状态已变更，请重发。");
-            return "limited";
+            return deny("late",end===pastCooldown?"【未转发】发送时处于验证冷却期，请重新验证。":
+              "【未转发】发送时已被封禁，解封后请重新验证。");
           }
           if(x.sent<user?.refusals?.at(-1)?.end) {
             const period=user.refusals.findLast(r=>covers(r,x,this.now()));
@@ -387,6 +399,8 @@ export class Store {
             if(period) return {denied:"held",range:period};
           }
         }
+        if(duringClosure(user,x.sent))
+          return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。");
         if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
           wait=user.cooldown-this.now();
           return deny("cooldown");
@@ -398,7 +412,14 @@ export class Store {
       const limited=maintenance && intakeLimit(m,this.sql.databaseSize,this.limits);
       if(x.cmd==="/usage" && !this.take("usage:"+x.uid,1,60000,onWait)) return "limited";
       if(maintenance) {
-        if(!this.take("maintenance:"+x.uid,12,60000)) return "limited";
+        if(!this.take("maintenance:"+x.uid,12,60000)) {
+          // Refused controls cannot come back to life after a refill. Protect
+          // the drain reserve too if an allowlisted account floods controls.
+          if((m.controlDrops||0)>=240) throw new BudgetError(true);
+          m.controlDrops=(m.controlDrops||0)+1;
+          this.remember(x,sig);
+          return {denied:"staff",queued:staffReport(this,x,"limit")};
+        }
       } else if(x.type==="private") {
         const now=this.now();
         if(user?.closed) return deny("closed","当前对话已关闭。本条未转发。");
@@ -464,7 +485,7 @@ export class Store {
       }
       this.push(x);
       return "queued";
-    },!maintenance);
+    },!maintenance,this.scope,false,"intake");
     if(result?.range && result.range.end*1000>this.now()) {
       if(this.waits.size>=512 && !this.waits.has(x.uid)) this.waits.delete(this.waits.keys().next().value);
       this.waits.set(x.uid,{range:result.range,epoch:this.service.epoch||0,prefix});
@@ -495,9 +516,13 @@ export class Store {
     let u;
     try { u=this.byThread(x.thread); }
     catch(e) { if(e instanceof InvalidUser) return "handled"; throw e; }
-    if(!u || u.ban || u.closed || x.mid<=(u.lastControl||0)) return "handled";
+    if(!u) return "handled";
+    if(u.ban || u.closed || x.mid<=(u.lastControl||0)) {
+      this.meter.staffCancelled=(this.meter.staffCancelled||0)+1;
+      return {denied:"staff",queued:staffReport(this,x,"changed")};
+    }
     const task=this.push({type:"staffAlbum",key,uid:u.uid,epoch:u.epoch,actor:x.uid,
-      thread:x.thread,ids:[x.mid]},MEDIA.window);
+      thread:x.thread,group:x.group,ids:[x.mid]},MEDIA.window);
     this.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
       key,task,now);
     return "delayed";
@@ -558,8 +583,10 @@ export class Store {
       const {type,uid,ids,mid,thread,update,ticket,actor}=failure==="invalid" ? {} : JSON.parse(row.data);
       if(type==="receipt") this.meter.unreported=(this.meter.unreported||0)+1;
       if(type==="staffResult") this.meter.staffUnreported=(this.meter.staffUnreported||0)+1;
-      else if(type==="admin" || type==="staffAlbum" || (actor && ["send","flush","topic"].includes(type)))
-        this.meter.staffFailed=(this.meter.staffFailed||0)+1;
+      else if(type==="admin" || type==="staffAlbum" || (actor && ["send","flush","topic"].includes(type))) {
+        if(failure==="cancelled") this.meter.staffCancelled=(this.meter.staffCancelled||0)+1;
+        else this.meter.staffFailed=(this.meter.staffFailed||0)+1;
+      }
       const code=failureCode(failure,issue),generation=this.meter.service?.generation;
       this.run("UPDATE tasks SET due=NULL,phase=?,data=? WHERE id=?",failure,
         encode({type,uid,ids,mid,thread,update,ticket,code,generation}),row.id);
@@ -724,7 +751,7 @@ export class Store {
       const progress=removed>0 || m.write>writes;
       if(pressure) m.pressureAt=now+(progress?60000:900000);
       next=m.nextGc=pressure ? m.pressureAt : now+(m.write-writes>=16?60000:300000);
-    });
+    },false,this.scope,false,"cleanup");
     return next;
   }
 }

@@ -1,6 +1,7 @@
 import {quote,outcome,rejection} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
+import {setClosed,duringClosure} from "./denials.js";
 import {MEDIA} from "./media.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
@@ -81,7 +82,7 @@ export class Logic {
     if(u.challenge?.until>now) return true;
     // Never put a message into a buffer whose quiz cannot be issued.
     let wait;
-    if(!db.take("quiz:"+u.uid,3,300000,ms=>wait=ms)) {
+    if(!db.take("quiz:"+u.uid,3,300000,ms=>wait=ms,false,undefined,u)) {
       rejection(db,x,"quizWait",wait);
       return false;
     }
@@ -114,6 +115,10 @@ export class Logic {
     if(u.ban) return;
     if(u.closed) {
       if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,"当前对话已关闭。本条未转发。",undefined,x.mid);
+      return;
+    }
+    if(duringClosure(u,x.sent)) {
+      rejection(db,x,"late",0,undefined,undefined,"【未转发】发送时会话已关闭或刚恢复，请核对后重发。");
       return;
     }
     if(!trusted(u,now) && u.challenge && u.challenge.until<=now) {
@@ -236,7 +241,7 @@ export class Logic {
         db.push({...job,type:"send",ids:[mid]});
         return "routed";
       }
-      const task=db.push({...job,type:"flush",k,ids:[mid]},MEDIA.window);
+      const task=db.push({...job,type:"flush",k,group:actor?group:undefined,ids:[mid]},MEDIA.window);
       u.albums[k]={task,private:!actor};
       return;
     }
@@ -263,11 +268,16 @@ export class Logic {
 
   manage(u,x) {
     const db=this.db;
+    const previous=u.lastAction||u.lastControl||0;
     if(x.event) {
-      if(x.mid>(u.lastControl||0)) {
+      if(x.mid>previous) {
+        u.lastAction=x.mid;
+        if(u.closed===(x.event==="closed") && !u.topicPending) return;
         this.cancelBuffer(u,"会话状态已改变");
         u.lastControl=x.mid;
-        u.closed=x.event==="closed";
+        delete u.topicPending;
+        const at=x.event==="closed" && x.sent ? Math.min(this.now(),x.sent*1000) : this.now();
+        setClosed(u,x.event==="closed",at);
         expire(u);
       }
       return;
@@ -282,8 +292,17 @@ export class Logic {
         (u.verified==="trusted"?" · 永久信任":trusted(u,this.now())?" · 已验证":" · 未验证"),u.thread);
       return;
     }
-    if(x.mid<=(u.lastControl||0)) return;
+    if(x.mid<=previous) return;
+    // An idempotent control still supersedes older commands, but is not
+    // a reason to invalidate an accepted reply or a pending album.
+    u.lastAction=x.mid;
+    if((x.cmd==="/trust" && !u.ban && u.verified==="trusted" && !u.cooldown) ||
+       (x.cmd==="/unban" && !u.ban) || (x.cmd==="/ban" && u.ban))
+      return this.notify(this.group,"状态未变 "+x.cmd,u.thread);
+    if(x.cmd==="/open" && !u.closed)
+      return this.notify(this.group,"话题 "+u.thread+" · 本地会话已开启，未重复操作。");
     u.lastControl=x.mid;
+    delete u.topicPending;
     this.cancelBuffer(u,"会话状态已改变");
     expire(u);
     if((x.cmd==="/trust" || x.cmd==="/reset") && u.cooldown>(u.rejectBefore||0)) {
@@ -300,7 +319,8 @@ export class Logic {
       case "/close":
       case "/open":
         // Block both directions until Telegram confirms the requested state.
-        u.closed=true;
+        setClosed(u,true,this.now());
+        u.topicPending=true;
         db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,closed:x.cmd==="/close"});
         return;
       default: throw new Error("command");
@@ -311,7 +331,8 @@ export class Logic {
   topicResult(x,confirmed) {
     const db=this.db,u=db.user(x.uid);
     if(!u || u.epoch!==x.epoch || u.thread!==x.thread || db.lookup(x.thread)!==u.uid) return;
-    u.closed=!confirmed || x.closed;
+    delete u.topicPending;
+    setClosed(u,!confirmed || x.closed,this.now());
     db.save(u);
     const action=x.closed?"关闭":"开启";
     // General remains reachable even if Telegram has closed the topic.
@@ -321,13 +342,13 @@ export class Logic {
     db.push({type:"notice",chat:this.group,text,topicUid:x.uid,topicId:x.thread,epoch:x.epoch});
   }
 
-  lost(u) {
+  lost(u,notify=true) {
     this.cancelBuffer(u,"原话题不可用");
     expire(u);
     u.thread=null;
     u.verified=0;
     delete u.creating;
-    if(!u.ban) this.notify(u.uid,"原话题不可用，请重新发送消息并验证。");
+    if(notify && !u.ban) this.notify(u.uid,"原话题不可用，请重新发送消息并验证。");
   }
 
   plan(x,u) {

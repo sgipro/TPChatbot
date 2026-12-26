@@ -81,7 +81,9 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
       job.lastMid=x.mid;
       if(kind==="muted" || job.kind!=="muted") {
         // Never describe mixed denials as a single media-specific failure.
-        if(kind==="full" && (album || job.album)) {
+        if(kind==="late" && job.text!==text) {
+          job.text="【未转发】消息延迟到达，请核对后补发。";
+        } else if(kind==="full" && (album || job.album)) {
           job.text="【未转发】暂存已满，请先完成验证或等待处理。";
         } else if(job.text!==text && kind!=="muted" && (kind==="album" || kind==="limited")) {
           job.text="【限流】未转发。发送过多，请稍后重发。";

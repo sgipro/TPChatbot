@@ -49,3 +49,33 @@ export function shortenWait(u,now,reset=false) {
     if(now%1000) r.changed=true;
   }
 }
+
+// Store only transitions, never message contents. Telegram's seconds make
+// both partial boundary seconds ambiguous. Overflow fails closed for old IDs.
+export function setClosed(u,closed,now) {
+  if(closed) {
+    u.closedAt??=u.closed ? now-86400000 : now;
+  } else if(u.closed) {
+    const from=Math.floor((u.closedAt??now-86400000)/1000), end=Math.ceil(now/1000);
+    const ranges=(u.closeRanges||[]).filter(r=>r[1]*1000>now-86400000);
+    if(from<end) {
+      const last=ranges.at(-1);
+      if(last && last[1]>=from) {
+        last[0]=Math.min(last[0],from);
+        last[1]=Math.max(last[1],end);
+      }
+      else ranges.push([from,end]);
+    }
+    if(ranges.length>128) u.closeCutoff=ranges.shift()[1];
+    u.closeRanges=ranges;
+    delete u.closedAt;
+  }
+  u.closed=closed;
+}
+
+export function duringClosure(u,sent) {
+  if(!sent || !u || u.closed) return false;
+  if(sent<u.closeCutoff) return true;
+  const ranges=u.closeRanges;
+  return sent<ranges?.at(-1)?.[1] && ranges.some(([a,b])=>a<=sent && sent<b);
+}

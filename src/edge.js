@@ -140,13 +140,15 @@ function policyHit(cache,item,update,now) {
   const bound=cache.windows?.get(item.uid);
   if(bound && !item.group && !item.recipient && item.sent>=bound.from && item.sent<bound.end &&
      item.sent*1000<=now && now<bound.end*1000 && !(cache.intake.uncertain.get(update)>now)) return true;
-  // A concurrent resume can change the required reply within this second.
-  return false;
+  const pause=cache.pauses?.get(item.uid);
+  return pause?.until>now && !item.recipient && item.sent>=pause.from && item.sent<pause.end &&
+    !(cache.intake.uncertain.get(update)>now);
 }
 
 function policyHints(cache,item,headers,now,epoch) {
   if(item.type==="admin" && (item.cmd==="/pause" || item.cmd==="/resume")) {
     cache.windows?.clear();
+    cache.pauses?.clear();
     cache.hintsEpoch++;
   } else if(item.type==="diagnose") {
     // /help can refresh the bot username. Ignore late stale responses too.
@@ -159,6 +161,12 @@ function policyHints(cache,item,headers,now,epoch) {
       const name=headers.get("X-TP-Other-Bot");
       if(name && name!==item.recipient && (name==="-" || /^[a-z0-9_]{5,32}$/.test(name)))
         cacheBlock(cache.others??=new Map(),item.recipient,now+1000);
+    }
+    const pause=headers.get("X-TP-Paused");
+    if(pause && /^\d{1,13}\/\d{1,13}$/.test(pause)) {
+      const [from,end]=pause.split("/").map(Number);
+      if(from>0 && from<end && end*1000<=Date.now() && now+BAN_HINT_MS>Date.now())
+        cacheBlock(cache.pauses??=new Map(),item.uid,{from,end,until:now+BAN_HINT_MS});
     }
     const window=headers.get("X-TP-Window");
     if(window && /^\d{1,13}\/\d{1,13}$/.test(window)) {
@@ -227,6 +235,19 @@ export async function webhook(request, env, ctx) {
       }
       return ok();
     }
+    // Coalesce only identical concurrent retries. A cancelled request cannot
+    // leave the next handler waiting indefinitely or authorize a new message.
+    const key=item.type==="private" ? u.update_id : undefined;
+    if(key!==undefined) {
+      const pending=cache.inflight?.get(key);
+      if(pending && pending.uid===item.uid && pending.mid===item.mid && pending.until>now) {
+        let timer;
+        try {
+          const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),pending.until-now);});
+          return await Promise.race([pending.done,timeout]) ? ok() : unavailable(lane);
+        } finally {clearTimeout(timer);}
+      }
+    }
     const edge=plan(ctx,lane,item,now,maintenance);
     const submission={...item,botId,update:u.update_id,edge};
     // Best effort, aggregate only. Never contact storage to report a cache hit.
@@ -235,7 +256,20 @@ export async function webhook(request, env, ctx) {
       if(cache.dropDay===Math.floor(now/86400000)) submission.edgeDrops=[cache.dropDay,cache.drops];
       cache.drops=0;
     }
-    const result=await admit(env,lane,submission);
+    let entry,finish;
+    if(key!==undefined && (cache.inflight?.size||0)<16) {
+      const done=new Promise(resolve=>{finish=resolve;});
+      entry={done,uid:item.uid,mid:item.mid,until:now+5500};
+      (cache.inflight??=new Map()).set(key,entry);
+    }
+    let result;
+    try { result=await admit(env,lane,submission); }
+    finally {
+      if(finish) {
+        if(cache.inflight.get(key)===entry) cache.inflight.delete(key);
+        finish(result?.status===200);
+      }
+    }
     if(!result) {
       warn(ctx,env,lane,submission,telegram);
       return unavailable(lane);

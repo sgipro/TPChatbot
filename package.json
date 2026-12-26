@@ -4,8 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test test/security.test.js test/delivery.test.js test/outage.test.js test/limits.test.js test/cadence.test.js test/recovery.test.js test/edge-guards.test.js test/denials.test.js test/accuracy.test.js",
-    "test:runtime": "node test/runtime.cjs"
+    "test": "node --test test/security.test.js test/delivery.test.js test/outage.test.js test/limits.test.js test/cadence.test.js test/recovery.test.js test/edge-guards.test.js test/denials.test.js test/accuracy.test.js test/transitions.test.js",
+    "test:runtime": "node test/runtime.cjs",
+    "test:pressure": "node test/pressure.cjs"
   },
   "cloudflare": {
     "bindings": {
