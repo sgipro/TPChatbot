@@ -179,6 +179,7 @@ export class Logic {
         if(u.cooldown>(u.rejectBefore||0)) {
           u.rejectBefore=u.cooldown;
           u.restrictedAt=u.cooledAt;
+          u.restrictionKind="cooldown";
         }
         delete u.cooldown;
         delete u.challenge;
@@ -266,20 +267,38 @@ export class Logic {
     return !u.ban && !u.closed && x.mid>(u.lastControl||0);
   }
 
+  controlFamily(x) {
+    if(x.event || x.cmd==="/open" || x.cmd==="/close") return "topic";
+    if(x.cmd==="/ban" || x.cmd==="/unban") return "ban";
+    if(x.cmd==="/reset" || x.cmd==="/trust") return "verify";
+  }
+
+  superseded(u,x) {
+    const family=this.controlFamily(x);
+    return family && x.mid<=(u.controlOrder?.[family]??u.lastAction??u.lastControl??0);
+  }
+
   manage(u,x) {
     const db=this.db;
-    const previous=u.lastAction||u.lastControl||0;
+    const family=this.controlFamily(x);
+    if(family) {
+      // Legacy records have one watermark. Seed once, before any independent
+      // control can advance the reply fence. Never let a retry undo a ban.
+      const old=u.lastAction||u.lastControl||0;
+      const order=u.controlOrder??={ban:old,topic:old,verify:old};
+      order[family]=x.mid;
+      delete u.lastAction;
+      if(family==="ban" && (u.ban || x.cmd==="/ban"))
+        order.verify=Math.max(order.verify,x.mid);
+    }
     if(x.event) {
-      if(x.mid>previous) {
-        u.lastAction=x.mid;
-        if(u.closed===(x.event==="closed") && !u.topicPending) return;
-        this.cancelBuffer(u,"会话状态已改变");
-        u.lastControl=x.mid;
-        delete u.topicPending;
-        const at=x.event==="closed" && x.sent ? Math.min(this.now(),x.sent*1000) : this.now();
-        setClosed(u,x.event==="closed",at);
-        expire(u);
-      }
+      if(u.closed===(x.event==="closed") && !u.topicPending) return;
+      this.cancelBuffer(u,"会话状态已改变");
+      u.lastControl=Math.max(u.lastControl||0,x.mid);
+      delete u.topicPending;
+      const at=x.event==="closed" && x.sent ? Math.min(this.now(),x.sent*1000) : this.now();
+      setClosed(u,x.event==="closed",at);
+      expire(u);
       return;
     }
     if(!x.cmd) {
@@ -292,26 +311,25 @@ export class Logic {
         (u.verified==="trusted"?" · 永久信任":trusted(u,this.now())?" · 已验证":" · 未验证"),u.thread);
       return;
     }
-    if(x.mid<=previous) return;
-    // An idempotent control still supersedes older commands, but is not
-    // a reason to invalidate an accepted reply or a pending album.
-    u.lastAction=x.mid;
+    // A no-op only supersedes older commands in the same family.
     if((x.cmd==="/trust" && !u.ban && u.verified==="trusted" && !u.cooldown) ||
        (x.cmd==="/unban" && !u.ban) || (x.cmd==="/ban" && u.ban))
       return this.notify(this.group,"状态未变 "+x.cmd,u.thread);
     if(x.cmd==="/open" && !u.closed)
       return this.notify(this.group,"话题 "+u.thread+" · 本地会话已开启，未重复操作。");
-    u.lastControl=x.mid;
-    delete u.topicPending;
+    u.lastControl=Math.max(u.lastControl||0,x.mid);
     this.cancelBuffer(u,"会话状态已改变");
     expire(u);
     if((x.cmd==="/trust" || x.cmd==="/reset") && u.cooldown>(u.rejectBefore||0)) {
       u.rejectBefore=Math.min(this.now(),u.cooldown);
       u.restrictedAt=u.cooledAt;
+      u.restrictionKind="cooldown";
     }
     switch(x.cmd) {
       case "/ban": u.ban=true; u.bannedAt=this.now(); u.verified=0; break;
-      case "/unban": if(u.ban) {u.rejectBefore=this.now();u.restrictedAt=u.bannedAt;} u.ban=false; break;
+      case "/unban":
+        u.rejectBefore=this.now();u.restrictedAt=u.bannedAt;u.restrictionKind="ban";
+        u.ban=false;break;
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":
         if(u.ban) return this.notify(this.group,"请先解除封禁。",u.thread);
@@ -320,17 +338,22 @@ export class Logic {
       case "/open":
         // Block both directions until Telegram confirms the requested state.
         setClosed(u,true,this.now());
-        u.topicPending=true;
-        db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,closed:x.cmd==="/close"});
+        u.topicPending=x.mid;
+        db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,mid:x.mid,closed:x.cmd==="/close"});
         return;
       default: throw new Error("command");
     }
     this.notify(this.group,"本地状态已更新 "+x.cmd,u.thread);
   }
 
+  currentTopic(u,x) {
+    return u && u.thread===x.thread && (x.mid ? u.topicPending===x.mid : u.epoch===x.epoch) &&
+      this.db.lookup(x.thread)===u.uid;
+  }
+
   topicResult(x,confirmed) {
     const db=this.db,u=db.user(x.uid);
-    if(!u || u.epoch!==x.epoch || u.thread!==x.thread || db.lookup(x.thread)!==u.uid) return;
+    if(!this.currentTopic(u,x)) return;
     delete u.topicPending;
     setClosed(u,!confirmed || x.closed,this.now());
     db.save(u);
@@ -339,7 +362,8 @@ export class Logic {
     const text="话题 "+x.thread+" · "+(confirmed ?
       "Telegram 已确认"+action+"，本地会话已"+action+"。" :
       "Telegram 未确认"+action+"，本地转发保持关闭。请核对话题状态与权限。");
-    db.push({type:"notice",chat:this.group,text,topicUid:x.uid,topicId:x.thread,epoch:x.epoch});
+    db.push({type:"notice",chat:this.group,text,topicUid:x.uid,topicId:x.thread,epoch:u.epoch,
+      topicMid:x.mid,closed:u.closed});
   }
 
   lost(u,notify=true) {
@@ -369,9 +393,10 @@ export class Logic {
         if(!u || u.thread || u.creating!==x.ticket || u.ban || u.closed || !trusted(u,this.now())) return;
         return ["createForumTopic",{chat_id:this.group,name:"会话 "+x.ticket.slice(0,10)}];
       case "topic":
+        if(this.currentTopic(u,x)) return [x.closed?"closeForumTopic":"reopenForumTopic",admin];
+        return;
       case "send":
         if(!u || u.epoch!==x.epoch || u.thread!==x.thread || this.db.lookup(x.thread)!==u.uid) return;
-        if(x.type==="topic") return [x.closed?"closeForumTopic":"reopenForumTopic",admin];
         if(u.ban || u.closed || (!x.actor && !trusted(u,this.now()))) return;
         if (!Array.isArray(x.ids) || !x.ids.length || x.ids.length>10 ||
             x.ids.some((id,i)=>!Number.isSafeInteger(id) || id<=0 || (i && id<=x.ids[i-1]))) return;

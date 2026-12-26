@@ -17,7 +17,10 @@ export function changeService(db,x,now) {
   if(x.cmd==="/status" || x.mid<=(old.mid||0)) return old;
   const next={...old,mid:x.mid};
   if(x.cmd==="/pause") {
-    if(!paused(old,now) || !old.pausedAt) next.pausedAt=now;
+    if(!paused(old,now) || !old.pausedAt) {
+      next.pausedAt=now;
+      delete next.staffWarned;
+    }
     next.epoch=(old.epoch||0)+1;
     next.until=x.minutes ? Math.ceil(now/1000)*1000+x.minutes*60000 : -1;
   } else if(paused(old,now)) next.until=now;

@@ -77,5 +77,19 @@ export function duringClosure(u,sent) {
   if(!sent || !u || u.closed) return false;
   if(sent<u.closeCutoff) return true;
   const ranges=u.closeRanges;
-  return sent<ranges?.at(-1)?.[1] && ranges.some(([a,b])=>a<=sent && sent<b);
+  return sent<ranges?.at(-1)?.[1] && ranges.findLast(([a,b])=>a<=sent && sent<b);
+}
+
+// Only called after deduplication and a definitive historical refusal.
+// Never use this counter to decide whether a message can be delivered.
+// The first 32 distinct updates retain exact IDs. Later ones in the same
+// interval need no extra seen row or task mutation, even after a restart.
+export function historyNotice(db,x,reason,from,end) {
+  if(!(from>0 && x.sent>=from && x.sent<end && end*1000<=db.now())) return;
+  const key="history:"+db.seenPrefix+x.uid+":"+reason+":"+from+":"+end;
+  const n=db.run("SELECT value FROM rates WHERE id=?",key)?.value||0;
+  if(n>=32) return "held";
+  db.run("INSERT INTO rates VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
+    key,n+1,db.now());
+  if(n===31) return "last";
 }

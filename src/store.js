@@ -1,5 +1,5 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {duringClosure,covers,rememberWait,shortenWait} from "./denials.js";
+import {duringClosure,historyNotice,covers,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
@@ -308,7 +308,8 @@ export class Store {
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
-    const deny=(kind,detail)=>{
+    const deny=(kind,detail,history)=>{
+      if(history==="held") return {denied:"held"};
       if(x.type!=="private") return kind==="banned"?"banned":"limited";
       // Unavailable conversations return before the normal bucket. Bound
       // repeated abuse here too, without charging tokens or media items.
@@ -334,7 +335,7 @@ export class Store {
         this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
         if(!scope && !muted) blocked("group",MEDIA.period);
       }
-      const queued=rejection(this,x,kind,wait,scope,reason,detail,limit);
+      const queued=rejection(this,x,kind,wait,scope,reason,detail,limit,history==="last");
       return {denied:kind,queued,wait,range:range||limit?.range};
     };
     const result=this.tx(m=>{
@@ -377,7 +378,8 @@ export class Store {
           if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now() || this.quiet(x.uid))
             return "limited";
           if(x.pausedReject==="late")
-            return deny("late","【未转发】发送时服务暂停，请核对后补发。");
+            return deny("late","【未转发】发送时服务暂停，请核对后补发。",
+              historyNotice(this,x,"pause",Math.floor(m.service.pausedAt/1000)+1,Math.floor(m.service.until/1000)));
           const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
           if(!r.queued) throw new BudgetError(false,60000,"notice");
           return r;
@@ -389,8 +391,11 @@ export class Store {
             const start=end===pastCooldown?user?.cooledAt:user?.restrictedAt;
             if((x.sent+1)*1000>end || !start || x.sent*1000<=start)
               return deny("boundary","【未转发】接收状态已变更，请重发。");
-            return deny("late",end===pastCooldown?"【未转发】发送时处于验证冷却期，请重新验证。":
-              "【未转发】发送时已被封禁，解封后请重新验证。");
+            const why=end===pastCooldown?"cooldown":user.restrictionKind;
+            return deny("late",why==="cooldown"?"【未转发】发送时处于验证冷却期，请核对后补发。":
+              why==="ban"?"【未转发】发送时已被封禁，请核对后补发。":
+              "【未转发】发送时接收受限，请核对后补发。",
+              historyNotice(this,x,"restriction",Math.floor(start/1000)+1,Math.floor(end/1000)));
           }
           if(x.sent<user?.refusals?.at(-1)?.end) {
             const period=user.refusals.findLast(r=>covers(r,x,this.now()));
@@ -399,8 +404,10 @@ export class Store {
             if(period) return {denied:"held",range:period};
           }
         }
-        if(duringClosure(user,x.sent))
-          return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。");
+        const closure=duringClosure(user,x.sent);
+        if(closure)
+          return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。",
+            Array.isArray(closure) && historyNotice(this,x,"closed",closure[0]+1,closure[1]-1));
         if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
           wait=user.cooldown-this.now();
           return deny("cooldown");

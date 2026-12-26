@@ -30,7 +30,7 @@ function duration(ms,muted=false) {
   return Math.floor(seconds/60)+" 分钟"+(seconds%60?" "+seconds%60+" 秒":"");
 }
 
-export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
+export function rejection(db,x,kind,wait,scope,reason,detail,limit,historyLast) {
   if(x.type!=="private") return;
   let text, period=60000, capacity=1, retryAt, category;
   if(kind==="quizWait") {
@@ -76,6 +76,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
   if(pending) {
     const job=JSON.parse(pending.data);
     if(job.type==="receipt" && job.key===key && job.uid===x.uid) {
+      if(historyLast) job.historyLast=true;
       job.count++;
       if(job.refs.length<32) job.refs.push(x.mid);
       job.lastMid=x.mid;
@@ -113,7 +114,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit) {
     db.take(firstKey,1,86400000);
     m.firstAlerts=(m.firstAlerts||0)+1;
   } else m.rejectionsSent=(m.rejectionsSent||0)+1;
-  const id=db.push({type:"receipt",uid:x.uid,mid:x.mid,text,retryAt,album,count:1,refs:[x.mid],key,kind},delay);
+  const id=db.push({type:"receipt",uid:x.uid,mid:x.mid,text,retryAt,album,count:1,refs:[x.mid],key,kind,historyLast:historyLast||undefined},delay);
   db.run("INSERT INTO rates VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
     key,id,db.now());
   return true;
@@ -161,6 +162,7 @@ export function receiptBody(x,now,current) {
   else if(x.kind==="daily" && current?.dayChanged) text="【未转发】当时媒体额度已满，请核对后补发。";
   else supplement=x.album && !text.includes("补发");
   if(supplement) text+="请核对相册，只补发缺项。";
+  if(x.historyLast) text+="同一受限时段的后续迟到消息不再逐条提醒。";
   const refs=x.count>x.refs?.length?"首末编号 "+x.mid+"、"+x.lastMid:"消息编号 "+x.refs?.join("、");
   const suffix=x.count>1?"合计 "+x.count+" 条（"+refs+"）。":"";
   return {chat_id:x.uid,...quote(x.mid),disable_notification:true,text:text+suffix};

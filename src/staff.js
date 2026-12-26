@@ -39,6 +39,10 @@ export function staffReport(db,x,kind,task,delay=0) {
 }
 
 export function staffBody(x) {
+  if(x.kind==="superseded") return {chat_id:x.actor,protect_content:true,
+    text:"【指令 "+x.cmd+" 未执行】已被后续操作取代。话题 "+x.thread+"，请用 /info 核对。"};
+  if(x.kind==="pauseFirst") return {chat_id:x.actor,protect_content:true,
+    text:"【回复未发送】服务暂停期间不转发回复，请恢复后重发。"};
   const subject=x.applied?"服务状态待核对":x.cmd?"指令 "+x.cmd+" 未执行":x.album?"相册有项目未发送":"回复未发送";
   const cause=x.kind==="limit"?"操作过快":x.kind==="expired"?"任务已过期":
     x.kind==="paused"?"服务暂停，已取消":x.kind==="changed"?"会话状态变更，已取消":"管理员身份核验超时";

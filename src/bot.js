@@ -106,7 +106,6 @@ export class Engine extends Logic {
     return result;
   }
   pauseResponse(x,now,sig,boundary=false) {
-    if(x.type==="admin") return response(200);
     const silent=()=>response(200);
     // Only suppress duplicate notices here, after checking the authoritative
     // service state. A different isolate may have already resumed the bot.
@@ -217,6 +216,24 @@ export class Engine extends Logic {
            x.sent*1000<=state.pausedAt && x.sent*1000>(state.restoredAt||0)) {
           x={...x,pausedReject:true};
         } else if(active) {
+          if(x.type==="admin") {
+            // Store one decision per operator for the entire pause, even
+            // across midnight, extensions and restarts. No reply content.
+            if(state.staffWarned?.includes(x.uid) || state.staffWarned?.length>=60)
+              return response(200);
+            const {queued,service}=this.db.tx(m=>{
+              (m.service.staffWarned??=[]).push(x.uid);
+              this.db.remember(x,sig);
+              return {queued:staffReport(this.db,x,"pauseFirst"),service:m.service};
+            },true);
+            this.db.serviceCache=service;
+            if(queued) {
+              await this.schedule("cover");
+              if(!this.running && !(this.resumeAt>now))
+                this.ctx.waitUntil(this.drain(true).catch(()=>console.warn("drain_interrupted")));
+            }
+            return response(200);
+          }
           return this.pauseHint(this.pauseResponse(x,now,sig),state,x,now);
         } else if(old) {
           if((x.sent+1)*1000<=state.until) {
@@ -570,6 +587,7 @@ export class Engine extends Logic {
           return this.notify(this.group,"未找到继承的封禁。当前话题请在话题内使用 /unban。");
         u.ban=false;
         u.rejectBefore=this.now();
+        u.restrictionKind="ban";
         db.save(u);
         this.notify(this.group,"已解除用户 "+u.uid+" 的继承封禁，仍需重新验证。");
       });
@@ -595,6 +613,19 @@ export class Engine extends Logic {
           if(!u.lastActive) db.save(u);
           return;
         }
+        if(x.type==="admin") {
+          const before=u.ban;
+          if(this.superseded(u,x)) {
+            if(x.event) return db.finish(row);
+            db.finish(row,"cancelled");
+            return staffReport(db,x,"superseded",row.id);
+          }
+          db.finish(row);
+          this.manage(u,x);
+          db.save(u);
+          if(!before && u.ban) banNotice(db,u);
+          return;
+        }
         db.finish(row);
         if(x.type==="private") {
           if(u.lastActive && u.cooldown>this.now() && !u.closed) {
@@ -604,12 +635,6 @@ export class Engine extends Logic {
           if(this.incoming(u,x)) return;
         } else if(x.type==="answer") {
           if(!this.answer(u,x)) return;
-        } else {
-          const before=u.ban;
-          this.manage(u,x);
-          db.save(u);
-          if(!before && u.ban) banNotice(db,u);
-          return;
         }
         db.save(u);
       });
@@ -618,7 +643,8 @@ export class Engine extends Logic {
     // A retried confirmation must not contradict a newer moderation action.
     if(x.type==="notice" && x.topicUid) {
       const current=db.user(x.topicUid);
-      if(!current || current.thread!==x.topicId || current.epoch!==x.epoch)
+      if(!current || current.thread!==x.topicId ||
+         (x.topicMid ? current.controlOrder?.topic!==x.topicMid || current.closed!==x.closed : current.epoch!==x.epoch))
         return db.delivery(()=>db.finish(row));
     }
     // A ban or silence can overtake queued private replies in the pump.
@@ -652,6 +678,12 @@ export class Engine extends Logic {
     }
     const plan=this.plan(x,u);
     if(!plan && x.type==="send") return db.delivery(()=>this.cancel(row,x,"会话已改变或验证过期"));
+    if(!plan && x.type==="topic" && x.mid && u?.thread===x.thread && u.controlOrder?.topic>x.mid)
+      return db.delivery(()=>{
+        db.finish(row,"cancelled");
+        return staffReport(db,{type:"admin",uid:x.actor,mid:x.mid,thread:x.thread,cmd:x.closed?"/close":"/open"},
+          "superseded",row.id);
+      });
     if(!plan) return fail("cancelled");
     const tier=x.type==="notice" && x.chat===this.group || x.type==="topic"?"admin":"ordinary";
     const result=await this.call(...plan,row,tier);

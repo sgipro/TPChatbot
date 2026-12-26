@@ -192,3 +192,148 @@ test("genuine trust changes still revoke a buffered reply and report only to the
   assert.deepEqual(h.copied(),[]);assert.equal(h.notes(44).length,0);
   assert.match(h.notes(33)[0].text,/相册.*未发送.*取消/);
 });
+
+for(const [first,next,field] of [["/ban","/open","ban"],["/close","/unban","closed"],
+  ["/ban","/trust","ban"],["/close","/reset","closed"]])
+  for(const actor of [33,44])test("role retry survives "+first+" then "+next+" by "+actor,async t=>{
+    const h=setup(t);
+    h.override=m=>m==="getChatMember"?{retry:4}:null;
+    await h.send(h.admin(81,first));h.override=null;
+    await h.tick(1000);await h.send(h.admin(81,next,actor));
+    h.restart();await h.tick(5000);await h.send(h.fresh(301));
+    assert.equal(h.db.user(11)[field],true);
+    assert.deepEqual(h.sent(),[]);assert.equal(h.meta().staffCancelled,0);
+  });
+
+for(const [first,next] of [["/ban","/unban"],["/close","/open"],["/reset","/trust"],["/trust","/ban"]])
+  test("superseded "+first+" before "+next+" has one private outcome",async t=>{
+    const h=setup(t),p=h.admin(81,first);
+    h.override=m=>m==="getChatMember"?{retry:4}:null;
+    await h.send(p);h.override=null;
+    await h.tick(1000);await h.send(h.admin(81,next,44));
+    h.restart();await h.tick(5000);await h.cold(p);
+    assert.equal(h.meta().staffCancelled,1);assert.equal(h.notes(44).length,0);
+    assert.equal(h.notes(33).length,1);assert.match(h.notes(33)[0].text,/未执行.*取代/);
+    assert.equal(h.db.user(11).ban,next==="/ban");assert.equal(h.db.user(11).closed,false);
+    assert.equal(h.db.user(11).verified,next==="/ban"?0:"trusted");
+  });
+
+for(const next of ["/reset","/open"])test("topic API retry after "+next,async t=>{
+  const h=setup(t);
+  h.override=m=>m==="closeForumTopic"?{retry:4}:null;
+  await h.send(h.admin(81,"/close"));h.override=null;
+  await h.tick(1000);await h.send(h.admin(81,next,44));h.restart();await h.tick(5000);
+  assert.equal(h.count("closeForumTopic"),next==="/reset"?2:1);
+  assert.equal(h.db.user(11).closed,next==="/reset");
+  assert.equal(h.notes(33).filter(c=>c.text.includes("取代")).length,next==="/reset"?0:1);
+});
+
+for(const cmd of ["/trust","/reset","quiz","legacy"])test("historical verification reason after "+cmd,async t=>{
+  const h=setup(t);
+  h.db.tx(()=>{
+    const u=h.db.user(11);u.verified=0;u.cooledAt=h.now();u.cooldown=h.now()+60000;h.db.save(u);
+  });
+  await h.tick(2000);const old=h.fresh(1);await h.tick(61000);
+  if(cmd==="quiz") {
+    await h.send(h.fresh(2));await h.send(h.answer(11,h.db.user(11).challenge));
+  } else if(cmd==="legacy") h.db.tx(()=>{
+    const u=h.db.user(11);u.restrictedAt=u.cooledAt;u.rejectBefore=u.cooldown;delete u.cooldown;h.db.save(u);
+  });
+  else await h.send(h.admin(81,cmd));
+  h.restart();await h.cold(old);await h.cold(old);
+  const notes=h.notes().filter(c=>c.reply_parameters?.message_id===1);
+  assert.equal(notes.length,1);assert.match(notes[0].text,cmd==="legacy"?/接收受限/:/验证冷却/);
+  assert.doesNotMatch(notes[0].text,/封禁|重新验证/);assert.ok(!h.sent().includes(1));
+});
+
+test("paused staff receive at most one private alert each per continuous pause",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(0,"/pause",44));await h.tick(2000);
+  const p=h.admin(81,"hi");p.message.date=h.now()/1000;
+  await h.send(p);h.restart();await h.cold(p);await h.send(h.admin(0,"/pause",44));
+  await h.send(h.admin(81,"again"));
+  for(let i=0;i<3;i++) {
+    const a=h.admin(81,"",44,"album");a.message.photo=[{}];await h.send(a);
+  }
+  for(const id of [33,44]){
+    assert.equal(h.notes(id).length,1);assert.match(h.notes(id)[0].text,/未发送.*暂停/);
+  }
+  await h.send(h.admin(0,"/resume"));await h.tick(2000);await h.cold(p);
+  await h.send(h.admin(0,"/pause"));await h.send(h.admin(81,"again"));
+  assert.equal(h.notes(33).length,2);assert.deepEqual(h.copied(),[]);
+});
+test("revoked staff never receive a pause alert or execute retried controls",async t=>{
+  const h=setup(t);
+  h.override=m=>m==="getChatMember"?{retry:4}:null;
+  await h.send(h.admin(81,"/ban"));h.override=null;h.roles.delete(33);
+  await h.send(h.admin(0,"/pause",44));await h.send(h.admin(81,"hi"));await h.tick(5000);
+  assert.equal(h.notes(33).length,0);assert.equal(h.db.user(11).ban,false);
+  assert.deepEqual(h.copied(),[]);
+});
+
+test("an unrelated verification reset cannot swallow a retried close confirmation",async t=>{
+  const h=setup(t);
+  h.override=m=>m==="sendMessage"?{retry:5}:null;
+  await h.send(h.admin(81,"/close"));h.override=null;
+  await h.send(h.admin(81,"/reset"));h.restart();await h.tick(5500);
+  assert.match(h.calls.at(-1).text,/已确认关闭/);
+});
+
+test("legacy action watermark applies to each family only once",async t=>{
+  const h=setup(t);
+  h.db.tx(()=>{
+    const u=h.db.user(11);u.lastAction=2;u.lastControl=1;h.db.save(u);
+  });
+  const old=h.admin(81,"/ban");h.admin(81,"/open");
+  const delayed=h.admin(81,"/ban");
+  await h.send(h.admin(81,"/open"));h.restart();await h.cold(old);
+  assert.equal(h.db.user(11).ban,false);await h.cold(delayed);
+  assert.equal(h.db.user(11).ban,true);
+  assert.deepEqual(h.db.user(11).controlOrder,{topic:4,verify:3,ban:3});
+});
+
+for(const mode of ["pause","closed","ban","cooldown"])
+  test("bounded historical refusals keep exact references and recovery boundaries: "+mode,async t=>{
+    const h=setup(t);
+    await h.send(h.fresh(99));await h.tick(2000);
+    if(mode==="cooldown") h.db.tx(()=>{
+      const u=h.db.user(11);u.cooledAt=h.now();u.cooldown=h.now()+60000;h.db.save(u);
+    });
+    else await h.send(h.admin(mode==="pause"?0:81,mode==="closed"?"/close":"/"+mode));
+    await h.tick(2500);
+    const old=Array.from({length:40},(_,i)=>h.fresh(100+i));
+    await h.tick(3000);
+    const boundary=h.fresh(140);
+    if(mode!=="cooldown") await h.send(h.admin(mode==="pause"?0:81,
+      mode==="closed"?"/open":mode==="pause"?"/resume":"/unban"));
+    if(mode==="cooldown" || mode==="ban")await h.send(h.admin(81,"/trust"));
+    await h.tick(1500);h.calls.length=0;
+    // Duplicate of a previously accepted identity must not appear in any receipt.
+    const accepted=h.fresh(99);accepted.message.date=old[0].message.date;
+    await h.cold(accepted);
+    for(const p of old.slice(0,32))assert.equal((await h.cold(p)).status,200);
+    h.restart();await h.tick(62000);
+    const before=h.meta().write;
+    for(const p of old.slice(32))assert.equal((await h.cold(p)).status,200);
+    await h.cold(old[0]);await h.cold(old[39]);
+    assert.equal(h.meta().write,before);assert.equal(h.meta().denials.late,32);
+    assert.equal(h.notes().length,2);assert.equal(h.notes()[0].reply_parameters.message_id,100);
+    assert.match(h.notes()[1].text,/不再逐条提醒/);
+    assert.ok(h.notes()[1].text.includes(old.slice(1,32).map(p=>p.message.message_id).join("、")));
+    assert.doesNotMatch(h.notes()[1].text,/99|132/);
+    const reply=await h.cold(boundary);await h.tick(62000);
+    if(mode==="pause"){
+      const inline=await reply.json();
+      assert.equal(inline.reply_parameters.message_id,140);assert.match(inline.text,/刚恢复/);
+    } else assert.ok(h.notes().some(c=>c.reply_parameters.message_id===140));
+    await h.send(h.fresh(141));assert.deepEqual(h.sent(),[141]);
+  });
+test("interrupted history commit cannot acknowledge or suppress the first receipt",async t=>{
+  const h=setup(t);await h.send(h.admin(0,"/pause"));await h.tick(3000);
+  const p=h.fresh(11);await h.tick(3000);await h.send(h.admin(0,"/resume"));
+  h.db.remember=()=>{throw Error("rollback")};
+  assert.equal(await h.send(p),503);
+  assert.equal(h.db.run("SELECT value FROM rates WHERE id LIKE 'history:%'"),undefined);
+  h.restart();await h.cold(p);await h.cold(p);
+  assert.equal(h.notes().length,1);assert.deepEqual(h.sent(),[]);
+});
