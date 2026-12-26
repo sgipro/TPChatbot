@@ -128,6 +128,14 @@ export function restrictionAt(u,sent,now) {
   return boundary || end>now ? "boundary" : {cutoff};
 }
 
+// Only an entire Telegram second before a recorded, completed limit
+// qualifies for the original-send-day budget. No inference for legacy
+// records without a start, or either partial transition second.
+export function beforeLimit(sent,start,end,now) {
+  return sent>0 && Number.isSafeInteger(start) && Number.isSafeInteger(end) &&
+    sent+1000<=start && start<end && end<=now;
+}
+
 // Within the existing admission budget, reserve headroom for live traffic.
 // Charge actual intake writes plus config and a margin for each new receipt.
 // Only final rejections after the identity and transition checks qualify.

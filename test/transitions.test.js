@@ -566,3 +566,152 @@ test("mixed cutoff and transition reminders never claim a ban or include accepte
   assert.match(h.notes()[1].text,/未转发.*核对后补发.*42、43/);
   assert.doesNotMatch(h.notes()[1].text,/封禁|冷却|44/);
 });
+
+function photo(h,mid,uid=11) {
+  const p=h.fresh(mid,"",uid);
+  delete p.message.text;
+  p.message.photo=[{file_id:"fixture"}];
+  return p;
+}
+
+async function autoMute(h,base) {
+  for(let i=0;i<8;i++)await h.cold(h.fresh(base+i));
+  const v=h.db.flood(11);
+  assert.equal(v.mutedAt,h.now());assert.ok(v.until>h.now());
+  await h.tick(v.until-h.now()+1200);await h.tick(2200);
+}
+
+for(const mode of ["mute","personal","global"])test("automatic cutoff uses one original-day budget: "+mode,async t=>{
+  const h=setup(t);h.seed(12,82);
+  if(mode!=="mute")await h.tick(86400000-h.now()%86400000-60000);
+  const make=i=>mode==="mute"?h.fresh(i):photo(h,i);
+  const old=Array.from({length:36},(_,i)=>make(100+i));
+  const good=make(99);await h.cold(good);await h.tick(6500);
+  if(mode==="mute")await autoMute(h,200);
+  else {
+    h.db.tx(m=>{
+      if(mode==="global")m.media=799;
+      else {
+        const v=h.db.flood(11);
+        v.media.count=99;h.db.saveFlood(11,v,h.now());
+      }
+    });
+    await h.cold(photo(h,200,mode==="global"?12:11));
+    await h.tick(60000);
+  }
+  h.restart();h.calls.length=0;
+  await h.cold(good);
+  await Promise.all([h.cold(old[0]),h.cold(old[0])]);
+  for(const p of old.slice(1))assert.equal((await h.cold(p)).status,200);
+  await h.tick(62000);await h.tick(2100);
+  assert.equal(h.meta().denials.late,32);
+  assert.ok(h.meta().historyCost>0 && h.meta().historyCost<=12800);
+  assert.equal(h.notes().length,2);
+  assert.match(h.notes()[0].text,/未转发.*延迟/);
+  assert.equal(h.notes()[0].reply_parameters.message_id,100);
+  assert.match(h.notes()[1].text,/不再逐条提醒/);
+  assert.doesNotMatch(h.notes()[1].text,/99|132/);
+  assert.deepEqual(h.sent(),[]);
+  if(mode==="mute") {
+    await autoMute(h,300);
+    await h.tick(86400000-h.now()%86400000+1100);
+  }
+  await h.send(h.admin(0,"/pause"));await h.tick(1100);
+  await h.send(h.admin(0,"/resume"));await h.tick(2200);
+  // A new restriction following the pause cannot erase an earlier decision.
+  await banCycle(h);h.restart();
+  const write=h.meta().write,notes=h.notes().length;
+  for(const p of [old[0],...old.slice(32)])assert.equal((await h.cold(p)).status,200);
+  assert.equal(h.meta().write,write);assert.equal(h.notes().length,notes);
+  h.calls.length=0;
+  await h.cold(make(400));await h.cold(h.fresh(401,"",12));
+  assert.deepEqual(h.sent(),[400,401]);assert.equal(h.meta().pending,0);
+});
+
+for(const mode of ["mute","personal","global"])test("history stop protects real transition seconds: "+mode,async t=>{
+  const h=setup(t);
+  const now=h.now(),media=mode!=="mute";
+  const make=i=>media?photo(h,i):h.fresh(i);
+  const old=make(10);
+  await h.tick(2200);const start=make(11);
+  const stop=media?now+86400000-now%86400000:h.now()+60000;
+  h.db.tx(m=>{
+    const v={hits:[]};
+    if(media)Object.assign(mode==="global"?m:v,{mediaStoppedAt:h.now(),mediaStop:stop});
+    else Object.assign(v,{mutedAt:h.now(),until:stop});
+    h.db.saveFlood(11,v,h.now());
+  });
+  await h.tick(2000);const inside=make(12);
+  await h.tick(stop-h.now());const end=make(13);
+  await h.tick(2000);h.db.tx(m=>{m.historyCost=12800;});
+  h.restart();
+  await h.cold(old);assert.ok(h.meta().historyThrough);
+  const write=h.meta().write;
+  await h.cold(inside);await h.cold(old);assert.equal(h.meta().write,write);
+  await h.cold(start);await h.tick(62000);await h.cold(end);await h.tick(62000);
+  assert.deepEqual(h.notes().map(n=>n.reply_parameters.message_id),media?[11]:[11,13]);
+  assert.deepEqual(h.sent(),media?[13]:[]);
+});
+
+for(const mode of ["mute","ban","cooldown"])test("partial album across a cutoff requests only missing items: "+mode,async t=>{
+  const h=setup(t);
+  const [a,b,c]=[10,11,12].map(i=>h.fresh(i,"part"));
+  await h.cold(a);await h.tick(4500);await h.tick(3000);
+  if(mode==="mute")await autoMute(h,20);
+  else if(mode==="ban")await banCycle(h);
+  else {
+    h.db.tx(()=>{const u=h.db.user(11);u.cooledAt=h.now();u.cooldown=h.now()+60000;h.db.save(u);});
+    await h.tick(62000);
+  }
+  h.restart();await h.cold(c);await h.cold(b);await h.cold(a);await h.cold(c);
+  await h.tick(62000);
+  const notes=h.notes().filter(n=>n.reply_parameters?.message_id<20);
+  assert.deepEqual(h.sent().filter(id=>id<20),[10]);
+  assert.equal(notes.length,1);assert.equal(notes[0].reply_parameters.message_id,12);
+  assert.match(notes[0].text,/未转发.*核对整组.*只补发缺项/);
+});
+
+test("a failed automatic cutoff transaction remains retryable and cannot charge the reminder twice",async t=>{
+  const h=setup(t);
+  const p=h.fresh(10,"batch");
+  await h.tick(2000);await autoMute(h,20);h.calls.length=0;
+  const push=h.db.push;h.db.push=()=>{throw Error("rollback");};
+  assert.equal((await h.cold(p)).status,503);h.db.push=push;
+  assert.equal(h.db.run("SELECT 1 FROM rates WHERE id LIKE 'history:%' OR id LIKE 'reject:%'"),undefined);
+  assert.equal(h.meta().historyCost||0,0);
+  h.restart();await h.cold(p);const cost=h.meta().historyCost;
+  assert.ok(cost>0);h.restart();await h.cold(p);
+  assert.equal(h.meta().historyCost,cost);assert.equal(h.notes().length,1);
+});
+
+for(const mode of ["mute","personal","global"])test("missing limit start never justifies a silent cutoff: "+mode,async t=>{
+  const h=setup(t);
+  await h.tick(86400000-h.now()%86400000-20000);
+  const p=mode==="mute"?h.fresh(11):photo(h,11);
+  await h.tick(3100);
+  h.db.tx(m=>{
+    if(mode==="global")m.media=800;
+    else if(mode==="personal")h.db.saveFlood(11,{hits:[],media:{day:m.day,count:100}},h.now());
+    else h.db.saveFlood(11,{hits:[],until:h.now()+10000},h.now());
+  });
+  if(mode==="global")await h.cold(photo(h,12));
+  await h.tick(21000);h.db.tx(m=>{m.historyCost=12800;});
+  h.restart();await h.cold(p);await h.tick(61000);await h.cold(p);
+  assert.equal(h.notes().filter(n=>n.reply_parameters?.message_id===11).length,1);
+  assert.deepEqual(h.sent(),[]);assert.equal(h.meta().historyThrough,undefined);
+});
+
+test("a lost confirmation only resolves through an exact identity after automatic refusal",async t=>{
+  const h=setup(t);
+  const a=h.fresh(11),b=h.fresh(12);
+  await h.tick(2500);await autoMute(h,20);h.calls.length=0;
+  const inspect=async p=>(await h.bot.accept({type:"private",uid:11,botId:"555",mid:p.message.message_id,
+    sent:p.message.date,update:p.update_id,edge:{inspect:true}})).status;
+  await h.cold(a);h.db.tx(m=>{m.historyCost=12800;});
+  await h.cold(b);h.restart();
+  assert.equal(await inspect(a),200);assert.equal(await inspect(b),503);
+  const write=h.meta().write;
+  await h.cold(a);await h.cold(b);
+  assert.equal(h.meta().write,write);assert.deepEqual(h.sent(),[]);
+  assert.deepEqual(h.notes().map(n=>n.reply_parameters.message_id),[11]);
+});

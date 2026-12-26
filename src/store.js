@@ -1,5 +1,5 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {duringClosure,historyNotice,restrictionAt,covers,rememberWait,shortenWait} from "./denials.js";
+import {beforeLimit,duringClosure,historyNotice,restrictionAt,covers,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
@@ -216,18 +216,22 @@ export class Store {
     const sent=x.sent*1000;
     if(sent<v.until) {
       if(sent+1000>v.until) return "boundary";
+      if(beforeLimit(sent,v.mutedAt,v.until,now)) return "prior";
       return !v.mutedAt || sent<=v.mutedAt ? "late" : "expired";
     }
     if(media && m.media>=MEDIA.daily) {
       m.mediaStop=(m.day+1)*DAY;
-      m.mediaStoppedAt??=now;
+      // Only admitMedia knows when the cap was reached. A later
+      // rejection cannot supply a missing start time for older records.
       block("user",undefined,"global");return "daily";
     }
     if(media && v.media?.day<m.day && v.media.count>=MEDIA.personal)
       v.mediaStop=(v.media.day+1)*DAY;
     for(const ledger of media?[v,m]:[]) {
-      if(now>=ledger.mediaStop && sent<ledger.mediaStop)
-        return !ledger.mediaStoppedAt || sent<=ledger.mediaStoppedAt ? "lateMedia" : "expired";
+      if(now>=ledger.mediaStop && sent<ledger.mediaStop) {
+        if(beforeLimit(sent,ledger.mediaStoppedAt,ledger.mediaStop,now)) return "prior";
+        return !ledger.mediaStoppedAt || sent<=ledger.mediaStoppedAt ? "late" : "expired";
+      }
     }
     const verified=u && (u.verified==="trusted" || u.verified>now) && !u.closed && !u.blockedUntil && !(u.cooldown>now);
     // The first admitted item pays for the group. Even with zero tokens,
@@ -383,9 +387,11 @@ export class Store {
             return stale;
           }
         }
+        let pausedFlood;
         if(x.pausedReject) {
-          if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now() || this.quiet(x.uid))
-            return "limited";
+          if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now()) return "limited";
+          pausedFlood=this.flood(x.uid);
+          if(pausedFlood?.until>this.now()) return "limited";
           if(x.pausedReject==="late") {
             const p=pauseAt(m.service,x.sent,this.now());
             return deny("late","【未转发】发送时服务暂停，请核对后补发。",
@@ -421,6 +427,14 @@ export class Store {
               historical("prior",x.sent,x.sent+1));
           if(user?.ban) return deny("banned");
           if(x.pausedReject) {
+            // A later pause must not restart writes for an older final
+            // refusal. A limit ending after the pause is not such proof.
+            const at=m.service?.pausedAt, sent=x.sent*1000;
+            const priorMute=beforeLimit(sent,pausedFlood?.mutedAt,pausedFlood?.until,at);
+            const priorMedia=isMedia(x) && (beforeLimit(sent,pausedFlood?.mediaStoppedAt,pausedFlood?.mediaStop,at) ||
+              beforeLimit(sent,m.mediaStoppedAt,m.mediaStop,at));
+            if(restriction!=="boundary" && (priorMute || priorMedia))
+              return deny("late","【未转发】消息延迟到达，请核对后补发。",historical("prior",x.sent,x.sent+1));
             const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
             if(!r.queued) throw new BudgetError(false,60000,"notice");
             return r;
@@ -464,8 +478,9 @@ export class Store {
         }
         const allowed=this.allowPrivate(x,waiting,blocked,user,save=>{savePaced=save;},plan=>{limit=plan;});
         if(allowed==="boundary") return deny("boundary","【限流】未转发。暂停刚结束，请重发本条。");
-        if(allowed==="late" || allowed==="lateMedia")
-          return deny("late","【未转发】消息延迟到达，请核对后补发。");
+        if(allowed==="late" || allowed==="prior")
+          return deny("late","【未转发】消息延迟到达，请核对后补发。",
+            allowed==="prior" ? historical("prior",x.sent,x.sent+1) : undefined);
         if(allowed==="backlog") return deny("backlog","【积压】未转发。请稍后补发。");
         // A retry or an existing penalty must not generate another alert.
         if(allowed==="expired" || (allowed===null && scope!=="user")) return "limited";

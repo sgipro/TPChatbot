@@ -160,10 +160,13 @@ export function receiptBody(x,now,current) {
   else if(x.kind==="full" && !current?.full) text="【未转发】当时暂存已满，请核对后补发。";
   else if(x.kind==="blocked") text="【未转发】当时话题待核对，请核对后补发。";
   else if(x.kind==="daily" && current?.dayChanged) text="【未转发】当时媒体额度已满，请核对后补发。";
-  else supplement=x.album && !text.includes("补发");
+  else if(x.album && (x.kind==="late" || x.kind==="boundary")) {
+    // A single quoted ID can represent missing siblings. Previously
+    // forwarded items must never be described as failed or sent again.
+    text=text.replace(/，请(?:核对后)?(?:补发|重发(?:本条)?)。$/,"。")+"请核对整组相册，只补发缺项。";
+  } else supplement=x.album && !text.includes("补发");
   if(supplement) text+="请核对相册，只补发缺项。";
-  if(x.historyLast) text+=x.kind==="boundary" ? "同一发送日的此类旧消息不再逐条提醒。" :
-    "同一受限时段的后续迟到消息不再逐条提醒。";
+  if(x.historyLast) text+="后续同类迟到消息不再逐条提醒。";
   const refs=x.count>x.refs?.length?"首末编号 "+x.mid+"、"+x.lastMid:"消息编号 "+x.refs?.join("、");
   const suffix=x.count>1?"合计 "+x.count+" 条（"+refs+"）。":"";
   return {chat_id:x.uid,...quote(x.mid),disable_notification:true,text:text+suffix};

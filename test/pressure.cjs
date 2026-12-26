@@ -92,10 +92,25 @@ export class Load extends DurableObject {
     if(this.bot.db.due()<=this.clock)await this.bot.drain();
     if(r.status!==200)throw Error("Unexpected "+r.status+" for "+x.mid);
   }
-  async control(mode,k) {
-    if(k===201)this.bot.db.tx(()=>{
+  seed() {
+    this.bot.db.tx(()=>{
       for(const uid of [11,12])this.bot.db.save({uid,thread:uid+80,epoch:1,verified:"trusted",ban:false,closed:false,albums:{},pending:[]});
     });
+  }
+  async control(mode,k) {
+    if(k===201)this.seed();
+    if(mode.startsWith("/mute")) {
+      const burst=mode==="/mute-flow"?1968:mode==="/mute-mid"?1492:1960;
+      if(k===burst) {
+        for(let i=0;i<8;i++)await this.run({type:"private",uid:11,mid:19990+i,update:19990+i,
+          sent:(this.start+2*DAY)/1000+15000});
+        this.clock+=4000;
+        await this.bot.drain();
+        const v=this.bot.db.flood(11);
+        if(v.until!==v.mutedAt+60000)throw Error("Missing automatic mute");
+      }
+      return;
+    }
     if(mode!=="/cooldown") {
       let cmd;
       if(k===1850 || (mode!=="/before" && k===300))cmd="/ban";
@@ -117,27 +132,44 @@ export class Load extends DurableObject {
   async replay(mode) {
     const db=this.bot.db;
     const stats=()=>JSON.parse(db.run("SELECT usage FROM config").usage);
+    const media=mode.startsWith("/media"),mute=mode.startsWith("/mute"),midLoad=mode==="/mute-mid";
     if(!this.seq) {
       this.seq=0;
       this.prior=stats();
       const u=db.user(11);
-      // Original sends span seconds 15030..42000 of day three.
-      const first=this.start+2*DAY+15030000,last=first+899*30000;
-      const prior=u.restrictions?.[0];
-      if(mode==="/cooldown" ? !(u.cooledAt>last && u.cooldown<=this.clock) :
-        u.ban || u.verified!=="trusted" || !(u.restrictedAt>last) ||
-        (mode==="/inside" && !(prior?.[0]<first && prior[1]>last)) ||
-        (mode==="/gap" && !(prior?.[1]<first)) || (mode==="/before" && prior))
-        throw Error("Bad interval fixture "+mode);
+      if(media || mute) {
+        const v=db.flood(11);
+        if(media && (v.media.count!==100 || v.mediaStop!==this.start+2*DAY))
+          throw Error("Missing personal media cap");
+        if(mute && db.quiet(11)!==(mode==="/mute-flow"))throw Error("Bad mute timing");
+        // The three accepted messages before the penalty are not replays.
+        if(mute && this.forwards.length!==3)throw Error("Unexpected burst delivery");
+        if(media && this.forwards.length!==100)throw Error("Unexpected media delivery");
+        this.forwards=[];
+      } else {
+        // Original sends span seconds 15030..42000 of day three.
+        const first=this.start+2*DAY+15030000,last=first+899*30000;
+        const prior=u.restrictions?.[0];
+        if(mode==="/cooldown" ? !(u.cooledAt>last && u.cooldown<=this.clock) :
+          u.ban || u.verified!=="trusted" || !(u.restrictedAt>last) ||
+          (mode==="/inside" && !(prior?.[0]<first && prior[1]>last)) ||
+          (mode==="/gap" && !(prior?.[1]<first)) || (mode==="/before" && prior))
+          throw Error("Bad interval fixture "+mode);
+      }
     }
     for(let j=0;j<100;j++) {
       const n=++this.seq,mid=20000+n;
-      await this.run({type:"private",uid:11,mid,update:mid,sent:(this.start+2*DAY)/1000+15000+30*n});
+      let sent=(this.start+2*DAY)/1000+15000+(midLoad?7:30)*n;
+      if(media)sent=(this.start+DAY)/1000+(mode==="/media-inside"?76200:60200)+10*n;
+      if(mode==="/mute-inside")sent=(this.start+2*DAY)/1000+58771+Math.floor(n/16);
+      await this.run({type:"private",uid:11,mid,update:mid,sent,media});
       this.clock+=500;
     }
-    if(this.seq<900)return Response.json({step:this.seq});
+    if(this.seq<(midLoad?3600:900))return Response.json({step:this.seq});
     const end=stats();
-    if(end.pending || end.received!==this.prior.received || end.api!==this.prior.api)
+    if(midLoad && (end.denials.late!==32 || !(end.historyCost>0 && end.historyCost<=12800)))
+      throw Error("Unbounded earlier refusals");
+    if(end.pending || end.received!==this.prior.received || (!midLoad && end.api!==this.prior.api))
       throw Error("Historical messages consumed live admissions or queued work");
     const write=end.write;
     const x={type:"private",uid:12,mid:32000,update:32000,sent:Math.floor(this.clock/1000)};
@@ -155,17 +187,24 @@ export class Load extends DurableObject {
   }
   async fetch(req){
     const mode=new URL(req.url).pathname;
-    const recovered=["/before","/gap","/cooldown","/inside"].includes(mode);
+    const media=mode.startsWith("/media");
+    const recovered=media || mode.startsWith("/mute") || ["/before","/gap","/cooldown","/inside"].includes(mode);
     if(!recovered && mode!=="/load") return this.history(mode);
     if(!this.id)this.start=this.clock;
     // Reach the last 4,096 rows of headroom by normal traffic, never by
     // seeding usage counters. Leave enough daily admissions for live users.
-    const dayThree=2*2880,stop=dayThree+1968;
+    const dayThree=2*2880,stop=dayThree+(mode==="/mute-mid"?1500:1968);
     if(recovered && this.id===stop)return this.replay(mode);
     for(let j=0;j<96 && (!recovered || this.id<stop);j++){
       const n=++this.id;
-      if(recovered && n>dayThree)await this.control(mode,n-dayThree);
+      if(recovered && !media && n>dayThree)await this.control(mode,n-dayThree);
       const msg={type:"private",uid:n+100,mid:n,update:n,botId:"555",sent:Math.floor(this.clock/1000)};
+      // Shift the last 100 day-two admissions so all simulated photo
+      // updates will be less than 24 hours old during next-day replay.
+      if(media && n>2880+1900 && n<=2880+2000) {
+        if(n===2880+1901){this.seed();this.clock=this.start+DAY+73000000;}
+        Object.assign(msg,{uid:11,mid:25000+n,media:true,sent:this.clock/1000});
+      }
       let res=await this.bot.accept({...msg});
       // Daily backoff includes a one-second safety margin. Retry that same
       // update after the margin and keep subsequent samples on the clock.
@@ -178,6 +217,8 @@ export class Load extends DurableObject {
       const expected=(n-1)%2880<2000 ? 200:503;
       if(res.status!==expected)throw Error("Unexpected status "+res.status+" for item "+n);
       this.clock=Math.floor(this.clock/30000)*30000+30000;
+      // Keep the first over-budget request to exercise the UTC retry guard.
+      if(media && n===2880+2001){this.id=dayThree;this.clock=this.start+2*DAY;}
     }
     const m=JSON.parse(this.bot.db.run("SELECT usage FROM config").usage);
     return Response.json({received:m.received,api:m.api,write:m.write,kinds:m.writeKinds,pending:m.pending});
@@ -208,20 +249,22 @@ async function main(){
       assert.equal(Object.values(stats.kinds).reduce((a,b)=>a+b,0),stats.write);
       console.log("PASS day",day,stats);
     }
-    for(const mode of ["before","gap","cooldown","inside"]) {
+    for(const mode of ["mute","mute-mid","mute-flow","mute-inside","media","media-inside","before","gap","cooldown","inside"]) {
       let stats;
-      for(let i=0;i<100 && stats?.seq!==900;i++) {
+      const midLoad=mode==="mute-mid",count=midLoad?3600:900;
+      for(let i=0;i<120 && stats?.seq!==count;i++) {
         const res=await mf.dispatchFetch("https://example.invalid/"+mode);
         if(!res.ok)throw Error((await res.text()).slice(0,300));
         stats=await res.json();
       }
-      assert.equal(stats.seq,900);
-      assert.ok(stats.prior>=59280-4096 && stats.write<59280);
-      assert.ok(stats.write>=stats.prior && stats.write-stats.prior<=10);
+      assert.equal(stats.seq,count);
+      assert.equal(stats.prior<59280-4096,midLoad);
+      assert.ok(stats.write<59280 && stats.write>=stats.prior);
+      assert.ok(stats.write-stats.prior<=(midLoad?1000:10));
       assert.deepEqual(stats.live,[[12,32000]]);
       assert.deepEqual(stats.final,stats.live);
       assert.equal(stats.pending,0);
-      console.log("PASS 900 delayed near write guard",mode,stats);
+      console.log("PASS delayed replay",mode,stats);
     }
     for(const mode of ["pause","closed","many","cycles"]){
       let stats;
