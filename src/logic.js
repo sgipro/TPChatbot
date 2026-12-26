@@ -1,4 +1,4 @@
-import {quote,outcome,rejection} from "./feedback.js";
+import {quote,outcome,rejection,closedText,pastClosed} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
 import {setClosed,duringClosure,endRestriction} from "./denials.js";
@@ -114,11 +114,11 @@ export class Logic {
     const db=this.db, now=this.now();
     if(u.ban) return;
     if(u.closed) {
-      if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,"当前对话已关闭。本条未转发。",undefined,x.mid);
+      if(db.take("closed:"+u.uid,1,60000)) this.notify(u.uid,closedText(x.group),undefined,x.mid);
       return;
     }
     if(duringClosure(u,x.sent)) {
-      rejection(db,x,"late",0,undefined,undefined,"【未转发】发送时会话已关闭或刚恢复，请核对后重发。");
+      rejection(db,x,"late",0,undefined,undefined,pastClosed);
       return;
     }
     if(!trusted(u,now) && u.challenge && u.challenge.until<=now) {
@@ -277,6 +277,9 @@ export class Logic {
 
   manage(u,x) {
     const db=this.db;
+    // A client-side reopen cannot release an explicit /close or supersede
+    // an outstanding /open. Only a native close may be undone by an event.
+    if(x.event==="opened" && u.closed && !u.nativeClosed) return;
     const family=this.controlFamily(x);
     if(family) {
       // Legacy records have one watermark. Seed once, before any independent
@@ -294,6 +297,8 @@ export class Logic {
       u.lastControl=Math.max(u.lastControl||0,x.mid);
       delete u.topicPending;
       const at=x.event==="closed" && x.sent ? Math.min(this.now(),x.sent*1000) : this.now();
+      if(x.event==="closed" && !u.closed) u.nativeClosed=true;
+      else delete u.nativeClosed;
       setClosed(u,x.event==="closed",at);
       expire(u);
       return;
@@ -331,6 +336,7 @@ export class Logic {
       case "/close":
       case "/open":
         // Block both directions until Telegram confirms the requested state.
+        delete u.nativeClosed;
         setClosed(u,true,this.now());
         u.topicPending=x.mid;
         db.push({type:"topic",uid:u.uid,actor:x.uid,thread:u.thread,epoch:u.epoch,mid:x.mid,closed:x.cmd==="/close"});

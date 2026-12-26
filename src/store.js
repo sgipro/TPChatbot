@@ -1,7 +1,7 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {beforeLimit,duringClosure,historyNotice,restrictionAt,covers,rememberWait,shortenWait} from "./denials.js";
+import {beforeLimit,duringClosure,closedQuiet,gateNotice,historyNotice,restrictionAt,covers,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
-import {apiCeiling,rejection,outcome} from "./feedback.js";
+import {apiCeiling,rejection,outcome,closedText,pastClosed} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
 import {protectedCommand,pauseAt} from "./service.js";
@@ -312,7 +312,7 @@ export class Store {
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
-    const historical=(reason,from,end)=>historyNotice(this,x,reason,from,end,LIMITS.writes*LIMITS.ingress);
+    const historical=(reason,from,end,initial)=>historyNotice(this,x,reason,from,end,LIMITS.writes*LIMITS.ingress,initial);
     const deny=(kind,detail,history)=>{
       if(history==="stop") return {denied:"historyStop"};
       if(history==="held") return {denied:"held"};
@@ -323,6 +323,10 @@ export class Store {
         const now=this.now(), v=this.flood(x.uid)??{hits:[]};
         if(v.until>now) { waiting(v.until-now,true);return "limited"; }
         if(x.sent && (x.sent+1)*1000<=v.until) return "limited";
+        history=gateNotice(this,user,x,kind,now,LIMITS.writes*LIMITS.ingress);
+        if(history==="retry") return SKIP;
+        if(history==="held") return {denied:"held"};
+        if(history==="stop") return {denied:"historyStop"};
         strike(v,x,now,true);
         let until=now+900000;
         if(kind==="full") until=Math.min(until,user.challenge?.until??until);
@@ -394,18 +398,20 @@ export class Store {
           if(pausedFlood?.until>this.now()) return "limited";
           if(x.pausedReject==="late") {
             const p=pauseAt(m.service,x.sent,this.now());
-            return deny("late","【未转发】发送时服务暂停，请核对后补发。",
+            return deny("late","【未转发】发送时服务暂停。不会自动补发，请核对后重发。",
               p && historical("pause",Math.floor(p.pausedAt/1000)+1,Math.floor(p.until/1000)));
           }
         }
         if(x.type==="private" && x.sent) {
           // A later pause or ban must not turn a proven earlier refusal
           // into an unknown pre-pause submission or an ambiguous boundary.
+          if(user?.closed && closedQuiet(user,x,m,this.now()))
+            return {denied:"held"};
           const restriction=restrictionAt(user,x.sent,this.now());
           if(Array.isArray(restriction)) {
             const [start,end,why]=restriction;
             return deny("late",why==="cooldown"?"【未转发】发送时处于验证冷却期，请核对后补发。":
-              why==="ban"?"【未转发】发送时已被封禁，请核对后补发。":
+              why==="ban"?"【未转发】发送时已被封禁。不会自动补发，请核对后重发。":
               "【未转发】发送时接收受限，请核对后补发。",
               historical("restriction",Math.floor(start/1000)+1,Math.floor(end/1000)));
           }
@@ -417,8 +423,8 @@ export class Store {
           }
           const closure=duringClosure(user,x.sent);
           if(closure)
-            return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。",
-              Array.isArray(closure) && historical("closed",closure[0]+1,closure[1]-1));
+            return deny("late",pastClosed,
+              Array.isArray(closure) && historical("closed",closure[0]+1,closure[1]-1,closure[2]));
           // An older, completed cutoff is final even across a later pause
           // or ban. A pre-pause submission without that proof still needs
           // the normal notification transaction below.
@@ -463,7 +469,7 @@ export class Store {
         }
       } else if(x.type==="private") {
         const now=this.now();
-        if(user?.closed) return deny("closed","当前对话已关闭。本条未转发。");
+        if(user?.closed) return deny("closed",closedText(x.group));
         if(user?.blockedUntil>now) return deny("blocked","正在核对话题，本条未转发，请稍后重发。");
         if(user && !x.start) {
           const verified=user.verified==="trusted" || user.verified>now;
@@ -528,6 +534,9 @@ export class Store {
       this.push(x);
       return "queued";
     },!maintenance,this.scope,false,"intake");
+    // No denial was committed. Preserve read accounting but never publish
+    // a success, a mute, or a service-wide outage for this update.
+    if(result===SKIP) throw new BudgetError(false,60000,"notice");
     if(result?.range && result.range.end*1000>this.now()) {
       if(this.waits.size>=512 && !this.waits.has(x.uid)) this.waits.delete(this.waits.keys().next().value);
       this.waits.set(x.uid,{range:result.range,epoch:this.service.epoch||0,prefix});

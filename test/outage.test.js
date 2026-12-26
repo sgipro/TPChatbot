@@ -241,6 +241,10 @@ test("help retries across edges and aliases refresh only the original private he
   const edit=h.calls.at(-1);
   assert.equal(edit.method,"editMessageText");assert.equal(edit.chat_id,33);
   assert.equal(edit.message_id,1);assert.match(edit.text,/管理员指令/);
+  assert.match(edit.text,/暂停全局.*\/resume/);
+  assert.match(edit.text,/\/close .*\/open.*\/ban .*\/unban/);
+  assert.match(edit.text,/不暂存.*不自动补发/);
+  assert.ok(edit.text.length<4096);
   h.advance(61000);await h.post(h.help(44,14));await h.pump();
   assert.equal(h.count("sendMessage"),2);assert.equal(h.calls.at(-1).chat_id,44);
   h.advance(61000);h.roles.delete(33);await h.post(h.help(33,15));await h.pump();
@@ -597,4 +601,24 @@ test("a pause-second notice is final across resume, restart and another edge",as
   assert.equal(await (await h.post(x,{...h.env})).text(),"OK");await settle(h);
   assert.deepEqual(sent(h),[]);assert.equal(h.calls.filter(c=>c.chat_id===11).length,0);
   assert.equal(h.db.run("SELECT count(*) n FROM seen WHERE update_id=?",x.update_id).n,1);
+});
+
+test("local retries do not trip the shared circuit or strand a probe",async t=>{
+  const h=scenario(t),c=circuit();
+  const post=(uid,mid)=>admit(h.env,c,{type:"private",botId:"555",uid,mid,update:mid,edge:{}});
+  h.mock(async()=>new Response(null,{status:503,headers:{"X-TP-Limit":"local"}}));
+  for(let i=1;i<=8;i++) await post(11,i);
+  assert.equal(c.faults.size,0);
+  h.mock(async()=>new Response(null,{status:503}));
+  await post(12,9);
+  assert.equal(c.until,0);
+  c.until=h.now()-1;
+  h.mock(async()=>new Response(null,{status:503,headers:{"X-TP-Limit":"local"}}));
+  await post(11,10);
+  assert.equal(c.probing,false);
+  h.mock(h.real);
+  h.seed(12,82);
+  assert.equal((await post(12,11)).status,200);
+  await h.pump();assert.equal(h.count("forwardMessage"),1);
+  assert.equal(h.out.length,0);
 });

@@ -715,3 +715,161 @@ test("a lost confirmation only resolves through an exact identity after automati
   assert.equal(h.meta().write,write);assert.deepEqual(h.sent(),[]);
   assert.deepEqual(h.notes().map(n=>n.reply_parameters.message_id),[11]);
 });
+
+for(const mode of ["pause","ban","close"]) test("no buffering or replay across /"+mode,async t=>{
+  const h=setup(t);h.seed(12,82);
+  const global=mode==="pause",thread=global?0:81;
+  await h.send(h.admin(thread,"/"+mode));await h.tick(2100);
+  const old=[h.fresh(21),h.fresh(22,"pair"),h.fresh(23,"pair")];
+  const late=h.fresh(24),start=h.fresh(25);start.message.text="/start";
+  const response=await h.cold(old[0]);
+  const text=global?(await response.json()).text:h.notes().at(-1).text;
+  assert.match(text,/未转发.*不暂存.*不会自动/);
+  assert.match(text,global?/恢复后/:mode==="ban"?/解封后/:/管理员重开后/);
+  for(const p of [...old.slice(1),start])assert.equal((await h.cold(p)).status,200);
+  await h.tick(2500);
+  const u=h.db.user(11,true);
+  assert.deepEqual(u.pending,[]);assert.deepEqual(u.albums,{});assert.ok(!u.challenge);
+  assert.deepEqual(h.sent(),[]);assert.equal(h.meta().pending,0);
+  h.restart();
+  await h.send(h.admin(thread,global?"/resume":mode==="ban"?"/unban":"/open"));
+  if(mode==="ban") {
+    assert.equal(h.db.user(11).verified,0);
+    await h.send(h.admin(81,"/trust"));
+  }
+  await h.tick(2200);
+  for(const p of [...old,late,start])await h.cold(p);
+  await h.tick(62000);await h.cold(h.fresh(26));await h.tick(5000);
+  assert.deepEqual(h.sent(),[26]);assert.equal(h.meta().pending,0);
+});
+
+test("open, resume and unban only lift their own restriction",async t=>{
+  const h=setup(t);h.seed(12,82);
+  for(const [thread,cmd] of [[81,"/close"],[0,"/pause"],[0,"/resume"]])
+    await h.send(h.admin(thread,cmd));
+  await h.tick(2400);await h.cold(h.fresh(11));await h.cold(h.fresh(12,"",12));
+  assert.deepEqual(h.sent(),[12]);
+  await h.send(h.admin(0,"/pause"));await h.send(h.admin(81,"/ban"));await h.send(h.admin(81,"/open"));
+  assert.equal(h.db.user(11).ban,true);assert.equal(h.db.service.until,-1);
+  await h.tick(2400);await h.cold(h.fresh(13,"",12));await h.send(h.admin(0,"/resume"));
+  await h.tick(2400);await h.cold(h.fresh(14));await h.cold(h.fresh(15,"",12));
+  assert.deepEqual(h.sent(),[12,15]);
+});
+
+for(const kind of ["before","same","blocked","full","verified","album","legacy"])
+  test("exhausted rejection budget returns only local retry for "+kind,async t=>{
+    const h=setup(t);h.seed(12,82);
+    const old=h.fresh(10,kind==="album"?"kept":"");
+    if(kind==="before")await h.tick(2100);
+    h.db.tx(m=>{
+      const u=h.db.user(11);
+      if(["full","verified","album"].includes(kind)){
+        if(kind!=="verified"){u.verified=0;u.challenge={until:h.now()+180000};}
+        u.pending=Array.from({length:kind==="verified"?10:5},(_,i)=>({mid:i+1,group:"kept"}));
+      } else if(kind==="blocked")u.blockedUntil=h.now()+600000;
+      else {u.closed=true;if(kind!=="legacy")u.closedAt=h.now();}
+      h.db.save(u);m.historyCost=12800;
+    });
+    await h.tick(8000);const before=h.meta().write;
+    for(let i=0;i<3;i++){
+      const r=await h.bot.accept({type:"private",uid:11,botId:"555",update:old.update_id,
+        mid:10,group:old.message.media_group_id,sent:old.message.date});
+      assert.equal(r.status,503);assert.equal(r.headers.get("X-TP-Limit"),"local");
+      assert.equal(r.headers.has("X-TP-Ack"),false);h.restart();
+    }
+    assert.equal((await h.cold(old)).status,503);
+    assert.equal(h.meta().write,before);assert.ok(!h.db.flood(11));
+    assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",old.update_id),undefined);
+    assert.equal(h.db.run("SELECT 1 FROM rates WHERE id LIKE 'reject:%'"),undefined);
+    assert.equal((await h.cold(h.fresh(20,"",12))).status,200);
+    assert.deepEqual(h.sent(),[20]);assert.equal(h.meta().pending,0);
+  });
+
+test("an active closure shares its 32 delayed receipts through restart, pause, reopen and UTC",async t=>{
+  const h=setup(t);
+  await h.tick(86400000-h.now()%86400000-120000);
+  await h.send(h.admin(81,"/close"));await h.tick(2100);
+  const packets=Array.from({length:40},(_,i)=>h.fresh(10+i));
+  for(const p of packets){await h.tick(2200);p.message.date=Math.floor(h.now()/1000)-2;}
+  await h.tick(7000);
+  for(const p of packets)await h.cold(p);
+  assert.equal(h.db.user(11).closedCount,32);
+  assert.equal(h.meta().denials.closed,32);assert.ok(!h.db.quiet(11));
+  const notes=h.notes().length;
+  h.restart();await h.send(h.admin(0,"/pause"));await h.cold(packets[37]);
+  await h.send(h.admin(0,"/resume"));await h.send(h.admin(81,"/open"));
+  await h.tick(65000);h.restart();const write=h.meta().write;
+  for(const p of packets)await h.cold(p);
+  assert.equal(h.meta().write,write);assert.equal(h.notes().length,notes);
+  await h.cold(h.fresh(60));assert.deepEqual(h.sent(),[60]);
+});
+
+test("a closed partial album and a concurrent namesake keep separate outcomes",async t=>{
+  const h=setup(t);h.seed(12,82);
+  const photos=uid=>[10,11,12].map(mid=>h.fresh(mid,"same",uid));
+  const [a,b,c]=photos(11),[d,e,f]=photos(12);
+  await h.cold(a);await h.tick(8000);await h.send(h.admin(81,"/close"));
+  await h.tick(65000);
+  await Promise.all([c,e,b,a,d,c,f,f].map(h.cold));await h.tick(6500);await h.tick(3000);
+  h.restart();await h.send(h.admin(81,"/open"));await h.tick(2100);
+  for(const item of [a,b,c,d,e,f])await h.cold(item);
+  await h.tick(62000);
+  assert.equal(h.notes().length,1);assert.equal(h.notes()[0].reply_parameters.message_id,12);
+  assert.match(h.notes()[0].text,/相册有未转发项.*已关闭.*不会自动补发.*重开后.*核对整组.*只补发缺项/);
+  const forwarded=h.calls.filter(c=>c.method.startsWith("forward"));
+  assert.deepEqual(forwarded.map(c=>[c.from_chat_id,c.message_thread_id,c.message_ids||[c.message_id]]),
+    [[11,81,[10]],[12,82,[10,11,12]]]);
+  assert.equal(h.meta().pending,0);
+});
+
+test("only a verified /open can release /close, including after a native reopen",async t=>{
+  const h=setup(t);h.seed(12,82);
+  await h.send(h.admin(81,"/close"));await h.tick(2300);h.restart();
+  const event=h.admin(81,"");event.message.forum_topic_reopened={};
+  await h.send(event);assert.equal(h.db.user(11).closed,true);
+  await h.send(h.admin(81,"/open",99));await h.tick(2000);
+  const start=h.fresh(11);start.message.text="/start";await h.cold(start);
+  const album=h.fresh(12,"album");await h.cold(album);
+  await h.send(h.admin(81,"ordinary reply"));await h.tick(2300);
+  await h.cold(h.fresh(13,"",12));
+  await h.cold(h.fresh(14,"",13));
+  assert.ok(h.db.user(13).challenge);assert.equal(h.db.user(11).thread,81);
+  assert.deepEqual(h.sent(),[13]);assert.deepEqual(h.copied(),[]);
+  const late=h.fresh(15);await h.tick(2000);
+  h.restart();await h.send(h.admin(81,"/open"));
+  assert.equal(h.count("reopenForumTopic"),1);assert.equal(h.db.user(11).closed,false);
+  await h.tick(2500);await h.cold(late);await h.cold(album);await h.cold(start);
+  await h.cold(h.fresh(16));await h.tick(62000);
+  assert.deepEqual(h.sent(),[13,16]);assert.equal(h.meta().pending,0);
+});
+
+test("failed closed-topic intake rolls back the active count, strike and receipt",async t=>{
+  const h=setup(t);await h.send(h.admin(81,"/close"));await h.tick(2100);
+  const p=h.fresh(10);await h.tick(6500);
+  const before=h.meta(),push=h.db.push;
+  h.db.push=()=>{throw Error("uncommitted");};
+  assert.equal((await h.cold(p)).status,503);h.db.push=push;
+  assert.equal(h.meta().write,before.write);assert.equal(h.meta().historyCost,before.historyCost);
+  assert.ok(!h.db.flood(11));assert.ok(!h.db.user(11).closedCount);
+  assert.equal(h.db.run("SELECT 1 FROM seen WHERE update_id=?",p.update_id),undefined);
+  h.restart();await h.cold(p);const cost=h.meta().historyCost;
+  assert.equal(h.db.user(11).closedCount,1);
+  assert.ok(cost>=h.meta().writeKinds.intake-before.writeKinds.intake+32);
+  await h.cold(p);assert.equal(h.meta().historyCost,cost);assert.equal(h.notes().length,1);
+  await h.send(h.admin(81,"/open"));await h.tick(2500);
+  for(let i=0;i<33;i++) {
+    const old=h.fresh(100+i);old.message.date=p.message.date;
+    await h.cold(old);
+  }
+  assert.equal(h.meta().denials.late,31);assert.deepEqual(h.sent(),[]);
+});
+
+test("five-second active gate threshold does not widen and exact identities survive recovery",async t=>{
+  const h=setup(t);await h.send(h.admin(81,"/close"));await h.tick(2000);
+  const a=h.fresh(10),b=h.fresh(11);await h.tick(5000);
+  await h.cold(a);assert.equal(h.db.user(11).closedCount,undefined);
+  await h.tick(1);await h.cold(b);assert.equal(h.db.user(11).closedCount,1);
+  await h.tick(1100);await h.send(h.admin(81,"/open"));await h.tick(2200);
+  h.restart();await h.cold(a);await h.cold(b);await h.cold(h.fresh(12));
+  assert.deepEqual(h.sent(),[12]);
+});

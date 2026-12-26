@@ -63,12 +63,14 @@ export function setClosed(u,closed,now) {
       if(last && last[1]>=from) {
         last[0]=Math.min(last[0],from);
         last[1]=Math.max(last[1],end);
+        if(u.closedCount) last[2]=Math.min(32,(last[2]||0)+u.closedCount);
       }
-      else ranges.push([from,end]);
+      else ranges.push(u.closedCount ? [from,end,u.closedCount] : [from,end]);
     }
     if(ranges.length>128) u.closeCutoff=ranges.shift()[1];
     u.closeRanges=ranges;
     delete u.closedAt;
+    delete u.closedCount;
   }
   u.closed=closed;
 }
@@ -141,21 +143,56 @@ export function beforeLimit(sent,start,end,now) {
 // Only final rejections after the identity and transition checks qualify.
 // For a pre-cutoff message the decision covers just its own complete second.
 const HISTORY_COST=12800, LIVE_HEADROOM=4096;
-export function historyNotice(db,x,reason,from,end,ceiling) {
+function room(m,ceiling) {
+  return (m.historyCost||0)+64<=HISTORY_COST && m.write<ceiling-LIVE_HEADROOM;
+}
+
+// Only closedAt proves an interval that survives a later reopen. A full
+// buffer, a topic under review and a pre-close send require exact identity.
+// Keep album markers atomic with the item, even for older continuations.
+// Exclude both the send second and the possible reopen boundary.
+function closedHistory(u,x,now) {
+  return u?.closed && !x.group && u.closedAt>0 && x.sent*1000>u.closedAt &&
+    (x.sent+2)*1000<=now;
+}
+
+export function closedQuiet(u,x,m,now) {
+  return (x.sent<m.historyThrough || (u?.closedCount>=32 && x.sent*1000<now-5000)) &&
+    closedHistory(u,x,now);
+}
+
+export function gateNotice(db,u,x,kind,now,ceiling) {
+  const m=db.meter;
+  if(kind==="closed" && closedHistory(u,x,now)) {
+    if(closedQuiet(u,x,m,now)) return "held";
+    if(!room(m,ceiling)) return stopHistory(m);
+    if(x.sent*1000>=now-5000) return {before:m.write};
+    // The end is still moving. Store the count alongside the transition,
+    // independent of rates GC, then carry it into the archive on reopen.
+    const before=m.write;
+    u.closedCount=(u.closedCount||0)+1;
+    db.save(u);
+    return {before,last:u.closedCount===32};
+  }
+  return room(m,ceiling) ? {before:m.write} : "retry";
+}
+
+function stopHistory(m) {
+  // Persist the cutoff once, including across cold UTC rollover retries.
+  m.historyThrough=(m.day+1)*86400;
+  return "stop";
+}
+
+export function historyNotice(db,x,reason,from,end,ceiling,initial=0) {
   if(!(from>0 && x.sent>=from && x.sent<end && end*1000<=db.now())) return;
   const m=db.meter;
-  if(x.sent<m.historyThrough) return "held";
-  if((m.historyCost||0)+64>HISTORY_COST || m.write>=ceiling-LIVE_HEADROOM) {
-    // Persist the cutoff once. A cold retry after UTC rollover must not
-    // restart notifications for the same already suppressed seconds.
-    m.historyThrough=(m.day+1)*86400;
-    return "stop";
-  }
+  if(initial>=32 || x.sent<m.historyThrough) return "held";
+  if(!room(m,ceiling)) return stopHistory(m);
   // A later ban must not reset a prior-message cap. Bucket by original
   // send day, not arrival day or a moving cutoff. Never use it for admission.
   const bucket=reason==="prior" ? Math.floor(x.sent/86400) : from+":"+end;
   const key="history:"+db.seenPrefix+x.uid+":"+reason+":"+bucket;
-  const n=db.run("SELECT value FROM rates WHERE id=?",key)?.value||0;
+  const n=db.run("SELECT value FROM rates WHERE id=?",key)?.value||initial;
   if(n>=32) return "held";
   const before=m.write;
   db.run("INSERT INTO rates VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",

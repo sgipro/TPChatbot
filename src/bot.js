@@ -1,4 +1,4 @@
-import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody} from "./feedback.js";
+import {quote,banNotice,feedbackLimit,firstLimit,apiCeiling,outcome,receiptBody,closedText} from "./feedback.js";
 import {setClosed} from "./denials.js";
 import {staffBody,staffReport} from "./staff.js";
 import {MAX_MUTE,nextLimit} from "./rate.js";
@@ -158,7 +158,7 @@ export class Engine extends Logic {
       else if(!(e instanceof InvalidUser)) throw e;
       return silent();
     }
-    const text=boundary ? "服务刚恢复，本条未转发，请稍后重发。" : "机器人暂时停止服务，请稍后再试。暂停期间的消息不会转发，请恢复后重发。";
+    const text=boundary ? "服务刚恢复，本条未转发，请稍后重发。" : "【未转发】机器人暂时停止服务。暂停期间不暂存消息。恢复后不会自动补发，请重新发送。";
     return Response.json(x.type==="answer" ?
       {method:"answerCallbackQuery",callback_query_id:x.cb,text} :
       {method:"sendMessage",chat_id:x.uid,...quote(x.mid),text});
@@ -508,7 +508,7 @@ export class Engine extends Logic {
         const current=db.user(x.uid);
         if(!current?.ban) {
           if(x.kind==="ban") return db.delivery(()=>db.finish(row));
-          x.text="【封禁（BAN）】这条消息在封禁期间未转发，封禁已解除。";
+          x.text="【封禁（BAN）】封禁期间未转发。现已解封，不会自动补发。";
         }
       }
       const tier=x.kind==="ban"?"admin":x.kind==="outcome"?"outcome":"ordinary";
@@ -893,7 +893,7 @@ export class Engine extends Logic {
         "本批 "+x.ids.length+" 项未能确认全部投递，可能部分已送达。"+
         (count===undefined?"返回编号异常。":"Telegram 仅返回 "+count+" 项，无法确定具体缺项。")+
         "引用首项仅用于定位，请先核对，勿整组重发。" :
-        reason==="failed" && code==="E202" ? "【未转发】话题已关闭，请联系管理员开启。" :
+        reason==="failed" && code==="E202" ? closedText(x.ids?.length>1) :
         reason==="failed" && code==="E201" ? "【未转发】原话题已失效，请重新验证后补发。" :
         reason==="failed" && x.type==="send" ? "【转发失败】Telegram 拒绝转发，请联系管理员核对。" :
         "未能确认投递，请联系管理员核对。";

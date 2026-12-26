@@ -29,8 +29,14 @@ function failed(c,lease,x,r,overloaded) {
   const retry=Number(r?.headers?.get("Retry-After"));
   const hinted=(r?.status===503 || r?.status===429) && Number.isSafeInteger(retry) && retry>0;
   if(hint==="local") {
-    // A command with insufficient budget cannot exhaust the whole control lane.
-    remember(c.faults,key,{uid:x.uid,at:now,count:0,until:now+1000});
+    // A local budget refusal is not evidence of a shared outage. Keep
+    // it out of the fault quorum and release a half-open probe immediately.
+    x.edge.local=true;
+    remember(c.local??=new Map(),key,now+1000);
+    if(lease.probe && lease.generation===c.generation) {
+      c.probing=false;
+      c.until=now;
+    }
     return;
   }
   if(!hinted && !overloaded && r?.status!==429) {
@@ -78,6 +84,7 @@ function enter(c,x,now) {
     if(lease.expires>now) break;
     c.leases.delete(lease);
   }
+  if(c.local?.get(x.update)>now) {edge.local=true;return;}
   if(c.leases.size>=16 || c.actors.get(x.uid)>now || c.faults.get(x.update)?.until>now) return;
   // A duplicate at the UTC rollover may consume the first probe. Give
   // another sender a single exclusive check, never an admission grant.
@@ -192,7 +199,7 @@ export function plan(ctx,c,x,now,control) {
 // still protect intake and return a retryable response.
 export function warn(ctx,env,c,x,send) {
   const now=Date.now(),edge=x.edge,kind=c.reason;
-  if(!edge.enabled || kind==="binding" || kind==="refill" || c.probing ||
+  if(!edge.enabled || edge.local || kind==="binding" || kind==="refill" || c.probing ||
      c.quiet>now || c.tickets?.day!==Math.floor(now/DAY)) return;
   const offline=!c.shared && !edge.inspect && !edge.noticeOnly &&
     (kind==="temporary" || edge.permit==="offline" || edge.uncertain);

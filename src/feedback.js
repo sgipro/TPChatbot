@@ -13,6 +13,11 @@ export function apiCeiling(limits,tier="ordinary") {
   return tier==="admin"?max:tier==="outcome"?max-admin:max-admin-outcomes;
 }
 
+export const closedText=album=>album ?
+  "【相册有未转发项】对话已关闭，不会自动补发。管理员重开后请核对整组，只补发缺项。" :
+  "【未转发】对话已关闭，不暂存消息。不会自动补发，请等管理员重开后再发。";
+export const pastClosed="【未转发】发送时会话已关闭或刚恢复。不会自动补发，请核对后重发。";
+
 const reasons={
   items:"每分钟最多 30 项媒体。",
   groups:"每分钟最多 3 组相册。",
@@ -39,7 +44,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit,historyLast) 
   } else if(detail) text=detail;
   else if(kind==="banned") {
     period=3600000;
-    text="【封禁（BAN）】未转发。管理员已封禁你，解封前不接收消息。";
+    text="【封禁（BAN）】未转发。封禁期间不接收、不暂存消息。解封后不会自动发送。";
   } else if(kind==="muted") {
     text="【限流】未转发。连续超速，";
     retryAt=db.now()+wait;
@@ -123,7 +128,7 @@ export function rejection(db,x,kind,wait,scope,reason,detail,limit,historyLast) 
 export function banNotice(db,u) {
   if((db.meter.pending||0)>=318 || !db.take("ack:control:"+u.uid,1,60000)) return;
   db.push({type:"receipt",uid:u.uid,kind:"ban",
-    text:"【封禁（BAN）】管理员已封禁你，解封前不接收消息。"});
+    text:"【封禁（BAN）】管理员已封禁你。封禁期间不接收、不暂存消息。解封后不会自动发送。"});
 }
 
 // Only a trusted internal task may request a terminal notification.
@@ -136,11 +141,11 @@ export function outcome(db,uid,text,mid) {
 
 export function receiptBody(x,now,current) {
   let text=x.text, supplement=false;
-  if(current?.ban) text="【封禁（BAN）】未转发。当前已封禁。";
-  else if(current?.paused) text="【未转发】服务已暂停，请恢复后补发。";
+  if(current?.ban) text="【封禁（BAN）】未转发。当前已封禁，解封后不会自动发送。";
+  else if(current?.paused) text="【未转发】服务已暂停，不会自动补发。请恢复后重新发送。";
   else if(current?.until>now && x.kind!=="muted")
     text="【限流】未转发。暂停接收 "+duration(current.until-now,true)+"。";
-  else if(current?.closed && x.kind!=="muted") text="【未转发】当前对话已关闭。";
+  else if(current?.closed && x.kind!=="muted") text=closedText(x.album);
   else if(current?.cooldown>now) text="【验证冷却】未转发。请 "+duration(current.cooldown-now,true)+"后重新验证。";
   else if(current?.blockedUntil>now && x.kind!=="muted") text="【未转发】正在核对话题，请稍后再试。";
   else if(x.retryAt) {
@@ -156,7 +161,8 @@ export function receiptBody(x,now,current) {
       if(x.kind==="window" && ms>10000) text+="等待期间不接收新消息。";
     }
   } else if(x.kind==="cooldown") text="【未转发】当时处于验证冷却期。";
-  else if(x.kind==="closed") text="【未转发】当时对话已关闭。";
+  else if(x.kind==="closed") text=x.album ?
+    "【相册有未转发项】当时对话已关闭，不会自动补发。请核对整组，只补发缺项。" : "【未转发】当时对话已关闭，不会自动补发。请核对后重发。";
   else if(x.kind==="full" && !current?.full) text="【未转发】当时暂存已满，请核对后补发。";
   else if(x.kind==="blocked") text="【未转发】当时话题待核对，请核对后补发。";
   else if(x.kind==="daily" && current?.dayChanged) text="【未转发】当时媒体额度已满，请核对后补发。";
