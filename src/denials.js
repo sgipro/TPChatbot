@@ -74,22 +74,62 @@ export function setClosed(u,closed,now) {
 }
 
 export function duringClosure(u,sent) {
-  if(!sent || !u || u.closed) return false;
+  if(!sent || !u) return false;
   if(sent<u.closeCutoff) return true;
   const ranges=u.closeRanges;
   return sent<ranges?.at(-1)?.[1] && ranges.findLast(([a,b])=>a<=sent && sent<b);
 }
 
-// Only called after deduplication and a definitive historical refusal.
-// Never use this counter to decide whether a message can be delivered.
-// The first 32 distinct updates retain exact IDs. Later ones in the same
-// interval need no extra seen row or task mutation, even after a restart.
-export function historyNotice(db,x,reason,from,end) {
+// Maintain the legacy cutoff for ambiguous seconds. The archive is
+// evidence of a specific past restriction, never permission to forward.
+export function endRestriction(u,from,end,kind,now) {
+  if(!(end>0)) return;
+  const latest=end>=(u.rejectBefore||0);
+  const prior=latest ? [u.restrictedAt,u.rejectBefore,u.restrictionKind] : [from,end,kind];
+  if(prior[0]>0 && prior[1]>prior[0] && prior[1]>now-86400000) {
+    const history=(u.restrictions||[]).filter(r=>r[1]>now-86400000);
+    if(!history.some(r=>r[0]===prior[0] && r[1]===prior[1] && r[2]===prior[2])) history.push(prior);
+    u.restrictions=history.slice(-64);
+  }
+  if(latest) {
+    u.rejectBefore=end;
+    u.restrictedAt=from;
+    u.restrictionKind=kind;
+  }
+}
+
+export function restrictionAt(u,sent,now) {
+  if(!u || !sent) return;
+  const cooldown=u.cooldown<=now ? u.cooldown||0 : 0;
+  const end=Math.max(u.rejectBefore||0,cooldown);
+  if(sent*1000>=end) return;
+  if(u.restrictedAt>0 && sent*1000>u.restrictedAt && (sent+1)*1000<=u.rejectBefore)
+    return [u.restrictedAt,u.rejectBefore,u.restrictionKind];
+  if(u.cooledAt>0 && sent*1000>u.cooledAt && (sent+1)*1000<=cooldown)
+    return [u.cooledAt,cooldown,"cooldown"];
+  return u.restrictions?.findLast(([a,b])=>sent*1000>a && (sent+1)*1000<=b) || "boundary";
+}
+
+// Within the existing admission budget, reserve headroom for live traffic.
+// Charge actual intake writes plus config and a margin for each new receipt.
+// Never infer a refusal from exhaustion alone. Only proven historical
+// intervals after the identity check qualify, excluding partial seconds.
+const HISTORY_COST=12800, LIVE_HEADROOM=4096;
+export function historyNotice(db,x,reason,from,end,ceiling) {
   if(!(from>0 && x.sent>=from && x.sent<end && end*1000<=db.now())) return;
+  const m=db.meter;
+  if(x.sent<m.historyThrough) return "held";
+  if((m.historyCost||0)+64>HISTORY_COST || m.write>=ceiling-LIVE_HEADROOM) {
+    // Persist the cutoff once. A cold retry after UTC rollover must not
+    // restart notifications for the same already suppressed seconds.
+    m.historyThrough=(m.day+1)*86400;
+    return "stop";
+  }
   const key="history:"+db.seenPrefix+x.uid+":"+reason+":"+from+":"+end;
   const n=db.run("SELECT value FROM rates WHERE id=?",key)?.value||0;
   if(n>=32) return "held";
+  const before=m.write;
   db.run("INSERT INTO rates VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,stamp=excluded.stamp",
     key,n+1,db.now());
-  if(n===31) return "last";
+  return {before,last:n===31};
 }

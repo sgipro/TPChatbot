@@ -24,25 +24,41 @@ export class Load extends DurableObject {
     this.forwards=[];
     this.restart=()=>new Engine(local,conf,()=>this.clock,async (_,method,b)=>{
       if(method.startsWith("forward")) this.forwards.push([b.from_chat_id,b.message_id]);
-      return {ok:true,result:{message_id:this.id,chat:{id:b.chat_id},message_thread_id:b.message_thread_id}};
+      if(method==="getChatMember")return {ok:true,result:{user:{id:b.user_id},status:"administrator"}};
+      return {ok:true,result:{message_id:this.id||1,chat:{id:b.chat_id},message_thread_id:b.message_thread_id}};
     });
     this.bot=this.restart();
   }
   async alarm(){await this.bot.drain();}
   async history(mode) {
     if(!this.id) {
-      this.clock+=23*3600000;
+      // Recover 10,800 updates before midnight, beyond both old failure points.
+      this.clock+=22.5*3600000;
       this.start=this.clock;
       const db=this.bot.db;
-      if(mode==="/pause") {
+      if(mode==="/pause" || mode==="/many") {
         changeService(db,{cmd:"/pause",mid:1},this.start-46000000);
         changeService(db,{cmd:"/resume",mid:2},this.start-5000);
       }
       db.tx(()=>{
-        for(const uid of [11,12]) db.save({uid,thread:uid+80,epoch:1,verified:"trusted",
+        for(const uid of [mode==="/many"?100:11,12]) db.save({uid,thread:uid+80,epoch:1,verified:"trusted",
           ban:false,closed:false,albums:{},pending:[],closeRanges:uid===11 && mode==="/closed" ?
             [[this.start/1000-46000,this.start/1000-5]]:undefined});
       });
+      if(mode==="/cycles"){
+        for(const [cmd,mid,age] of [["/ban",151,46000000],["/unban",152,410000],
+          ["/ban",153,300000],["/unban",154,15000],["/trust",155,5000]]) {
+          this.clock=this.start-age;
+          const r=await this.bot.accept({type:"admin",botId:"555",uid:33,thread:91,
+            sent:Math.floor(this.clock/1000),update:100000+mid,mid,cmd});
+          if(r.status!==200)throw Error("control failed");
+          await Promise.all(this.jobs.splice(0));
+        }
+        const user=db.user(11);
+        if(user.ban || user.verified!=="trusted" || user.restrictions?.length!==1)
+          throw Error("missing previous ban");
+        this.clock=this.start;
+      }
     }
     const deliver=async (uid,mid,sent)=>{
       const r=await this.bot.accept({type:"private",uid,mid,update:mid,botId:"555",sent});
@@ -50,23 +66,25 @@ export class Load extends DurableObject {
       await Promise.all(this.jobs.splice(0));
       if(this.bot.db.due()<=this.clock) await this.bot.drain();
     };
+    const sender=n=>mode==="/many"?100+(n-1)%300:11;
     for(let i=0;i<100;i++){
       const n=++this.id;
-      if(n===7201) this.bot=this.restart();
-      await deliver(11,n,this.start/1000-45500+3*n);
+      if(n===10801) this.bot=this.restart();
+      await deliver(sender(n),n,this.start/1000-45500+3*n);
       this.clock+=500;
     }
     const db=this.bot.db;
     const stats=()=>JSON.parse(db.run("SELECT usage FROM config").usage);
-    if(this.id===7200) this.previous=stats();
+    if(this.id===10800) this.previous=stats();
     if(this.id===15000) {
-      await deliver(11,14999,this.start/1000-45500+3*14999);
+      await deliver(sender(9999),9999,this.start/1000-45500+3*9999);
       await deliver(12,90000,this.clock/1000);
-      await deliver(11,90001,this.clock/1000);
+      await deliver(sender(1),90001,this.clock/1000);
     }
     const m=stats();
     return Response.json({first:this.previous?.write,second:m.write,pending:m.pending,received:m.received,
-      registered:this.previous?.denials?.late,forwards:this.forwards});
+      registered:this.previous?.denials?.late,cost:this.previous?.historyCost,
+      secondLate:m.denials?.late||0,forwards:this.forwards});
   }
   async fetch(req){
     const mode=new URL(req.url).pathname;
@@ -116,18 +134,21 @@ async function main(){
       assert.equal(Object.values(stats.kinds).reduce((a,b)=>a+b,0),stats.write);
       console.log("PASS day",day,stats);
     }
-    for(const mode of ["pause","closed"]){
+    for(const mode of ["pause","closed","many","cycles"]){
       let stats;
       for(let i=0;i<150;i++){
         const res=await mf.dispatchFetch("https://example.invalid/"+mode);
         if(!res.ok)throw Error((await res.text()).slice(0,300));
         stats=await res.json();
       }
-      assert.equal(stats.registered,32);
-      assert.deepEqual(stats.forwards,[[12,90000],[11,90001]]);
+      if(mode==="many")assert.ok(stats.registered>=250 && stats.registered<1000);
+      else assert.equal(stats.registered,32);
+      assert.ok(stats.cost<=12800);
+      assert.equal(stats.secondLate,0);
+      assert.deepEqual(stats.forwards,[[12,90000],[mode==="many"?100:11,90001]]);
       assert.equal(stats.received,2);
       assert.equal(stats.pending,0);
-      assert.ok(stats.first<1000 && stats.second<1000);
+      assert.ok(stats.first<(mode==="many"?13000:1000) && stats.second<1000);
       console.log("PASS 15000 delayed across UTC rollover",mode,stats);
     }
   } finally {await mf.dispose();}

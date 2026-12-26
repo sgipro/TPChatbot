@@ -11,6 +11,14 @@ export function business(x) {
   return !["remove","topic","receipt","staffResult"].includes(x.type);
 }
 
+// Only completed pauses can establish a historical refusal.
+export function pauseAt(state,sent,now) {
+  if(!sent || sent*1000<=(state.restoredAt||0)) return;
+  const matches=p=>p.pausedAt>0 && sent*1000>=p.pausedAt && (sent+1)*1000<=p.until && p.until<=now;
+  if(sent*1000>=state.pausedAt) return matches(state)?state:undefined;
+  return state.pauses?.findLast(matches);
+}
+
 // The last accepted command wins even when an older role check or reply retries.
 export function changeService(db,x,now) {
   const old=db.service;
@@ -18,6 +26,11 @@ export function changeService(db,x,now) {
   const next={...old,mid:x.mid};
   if(x.cmd==="/pause") {
     if(!paused(old,now) || !old.pausedAt) {
+      if(old.pausedAt && old.until>old.pausedAt && old.until!==old.restoredAt) {
+        const {pausedAt,until,staffWarned}=old;
+        next.pauses=[...(old.pauses||[]),{pausedAt,until,staffWarned}]
+          .filter(p=>p.until>now-86400000).slice(-32);
+      }
       next.pausedAt=now;
       delete next.staffWarned;
     }

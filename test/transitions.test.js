@@ -337,3 +337,117 @@ test("interrupted history commit cannot acknowledge or suppress the first receip
   h.restart();await h.cold(p);await h.cold(p);
   assert.equal(h.notes().length,1);assert.deepEqual(h.sent(),[]);
 });
+
+for(const kind of ["pause","ban","cooldown"])test("a prior "+kind+" keeps its refusal interval after another cycle",async t=>{
+  const h=setup(t);
+  const begin=async()=>{
+    if(kind==="cooldown") h.db.tx(()=>{
+      const u=h.db.user(11);u.cooledAt=h.now();u.cooldown=h.now()+300000;u.verified=0;h.db.save(u);
+    });
+    else await h.send(h.admin(kind==="pause"?0:81,"/"+kind));
+    await h.tick(2200);
+  };
+  const end=async()=>{
+    await h.tick(2500);
+    if(kind==="pause")await h.send(h.admin(0,"/resume"));
+    else {
+      if(kind==="ban")await h.send(h.admin(81,"/unban"));
+      await h.send(h.admin(81,"/trust"));
+    }
+    await h.tick(2000);
+  };
+  await begin();
+  const old=Array.from({length:36},(_,i)=>h.fresh(100+i));
+  await end();
+  for(const msg of old)assert.equal((await h.cold(msg)).status,200);
+  await h.tick(65000);
+  const gap=h.fresh(150);await h.send(gap);await h.tick(2000);
+  await begin();const newer=h.fresh(160);
+  h.restart();const active=h.notes().length;
+  await h.cold(old[35]);await h.tick(1200);
+  assert.equal(h.notes().length,active);
+  await end();
+  h.restart();h.calls.length=0;
+  const before=h.meta().write;
+  for(const msg of [old[0],...old.slice(32),gap])assert.equal((await h.cold(msg)).status,200);
+  assert.equal(h.meta().write,before);assert.equal(h.notes().length,0);
+  await h.cold(newer);await h.tick(65000);await h.send(h.fresh(170));
+  assert.deepEqual(h.sent(),[170]);assert.equal(h.notes().length,1);
+  assert.equal(h.notes()[0].reply_parameters.message_id,160);
+  assert.match(h.notes()[0].text,kind==="cooldown"?/冷却/:kind==="pause"?/暂停/:/封禁/);
+});
+
+for(const mode of ["normal","already","revoked","timer","newPause"])
+  test("late staff album is scoped to its original pause: "+mode,async t=>{
+    const h=setup(t);
+    await h.send(h.admin(0,mode==="timer"?"/pause 1":"/pause",44));await h.tick(2100);
+    if(mode==="already")await h.send(h.admin(81,"during"));
+    const old=Array.from({length:3},()=>{
+      const p=h.admin(81,"",33,"late");
+      p.message.photo=[{}];p.message.date=Math.floor(h.now()/1000);return p;
+    });
+    await h.tick(mode==="timer"?61000:2500);
+    if(mode!=="timer")await h.send(h.admin(0,"/resume",44));
+    await h.tick(2100);
+    if(mode==="newPause")await h.send(h.admin(0,"/pause",44));
+    if(mode==="revoked")h.roles.delete(33);
+    h.restart();
+    for(const msg of old)assert.equal((await h.cold(msg)).status,200);
+    await h.tick(5000);h.restart();await h.cold(old[0]);await h.tick(2500);
+    assert.deepEqual(h.copied(),[]);assert.equal(h.notes(44).length,0);
+    assert.equal(h.notes(33).length,mode==="revoked"?0:1);
+    if(!["already","revoked"].includes(mode))assert.match(h.notes(33)[0].text,/未发送.*发送时服务已暂停/);
+    if(mode==="newPause"){
+      await h.send(h.admin(81,"new"));await h.tick(1500);assert.equal(h.notes(33).length,2);
+    }
+  });
+
+for(const stop of ["history","headroom"])
+  test("history stop preserves live intake, dedup and boundary checks across UTC: "+stop,async t=>{
+    const h=setup(t);h.seed(12,82);
+    await h.send(h.admin(0,"/pause"));await h.tick(2200);
+    const old=h.fresh(10),other=h.fresh(11,"",12);
+    await h.tick(2100);const boundary=h.fresh(12);await h.send(h.admin(0,"/resume"));
+    await h.tick(2000);
+    h.db.tx(m=>{if(stop==="history")m.historyCost=12800;else m.write=56000;});
+    await h.cold(old);const before=h.meta().write;
+    assert.ok(h.meta().historyThrough);assert.equal((await h.cold(other)).status,200);
+    assert.equal(h.meta().write,before);assert.equal(h.notes().length,0);
+    assert.match((await (await h.cold(boundary)).json()).text,/刚恢复/);
+    await h.send(h.fresh(20,"",12));assert.deepEqual(h.sent(),[20]);
+    await h.tick(86400000-h.now()%86400000+1100);h.restart();
+    await h.cold(old);await h.cold(other);
+    await h.send(h.fresh(21));assert.deepEqual(h.sent(),[20,21]);
+    assert.equal(h.notes().length,0);assert.equal(h.meta().historyCost,0);
+    await h.send(h.admin(0,"/pause"));await h.tick(2100);
+    const today=h.fresh(22);await h.tick(2100);await h.send(h.admin(0,"/resume"));
+    await h.tick(2000);await h.cold(today);assert.equal(h.notes().length,1);
+  });
+
+for(const prior of ["ban","closed"])test("later pause respects "+prior+" refusals and earlier successful IDs",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,prior==="ban"?"/ban":"/close"));await h.tick(2000);
+  const old=Array.from({length:34},(_,i)=>h.fresh(i+10));
+  await h.tick(2500);await h.send(h.admin(81,prior==="ban"?"/unban":"/open"));
+  if(prior==="ban")await h.send(h.admin(81,"/trust"));
+  await h.tick(2000);
+  for(const p of old)await h.send(p);
+  await h.tick(65000);const gap=h.fresh(100);await h.send(gap);
+  await h.tick(2500);await h.send(h.admin(0,"/pause"));await h.tick(2500);
+  await h.send(h.admin(0,"/resume"));await h.tick(2000);h.restart();
+  const before=h.meta().write;
+  for(const p of [old[32],old[33],gap])assert.equal((await h.cold(p)).status,200);
+  assert.equal(h.meta().write,before);
+  await h.send(h.fresh(101));assert.deepEqual(h.sent(),[100,101]);
+});
+
+test("expired cooldown retains earlier ban before the next quiz succeeds",async t=>{
+  const h=setup(t);
+  await h.send(h.admin(81,"/ban"));await h.tick(2200);
+  const old=h.fresh(21);await h.tick(2200);await h.send(h.admin(81,"/unban"));await h.tick(2000);
+  h.db.tx(()=>{
+    const u=h.db.user(11);u.cooledAt=h.now();u.cooldown=h.now()+300000;h.db.save(u);
+  });
+  await h.tick(301000);h.restart();await h.cold(old);
+  assert.match(h.notes().at(-1).text,/发送时已被封禁/);assert.deepEqual(h.sent(),[]);
+});

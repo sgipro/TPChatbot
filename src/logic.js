@@ -1,7 +1,7 @@
 import {quote,outcome,rejection} from "./feedback.js";
 import {questions} from "./questions.js";
 import {DAY} from "./store.js";
-import {setClosed,duringClosure} from "./denials.js";
+import {setClosed,duringClosure,endRestriction} from "./denials.js";
 import {MEDIA} from "./media.js";
 
 const random = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
@@ -176,11 +176,7 @@ export class Logic {
         const days=Number(this.env.VERIFIED_DAYS);
         u.verified=this.now()+(Number.isInteger(days)&&days>=7&&days<=30?days:30)*DAY;
         delete u.strikes;
-        if(u.cooldown>(u.rejectBefore||0)) {
-          u.rejectBefore=u.cooldown;
-          u.restrictedAt=u.cooledAt;
-          u.restrictionKind="cooldown";
-        }
+        if(u.cooldown) endRestriction(u,u.cooledAt,u.cooldown,"cooldown",this.now());
         delete u.cooldown;
         delete u.challenge;
         this.db.push({type:"answered",uid:u.uid,mid:x.mid});
@@ -190,6 +186,7 @@ export class Logic {
         text="请在 "+minutes+" 分钟后重试并重发消息。";
         this.cancelBuffer(u,"验证未通过");
         expire(u);
+        if(u.cooldown) endRestriction(u,u.cooledAt,u.cooldown,"cooldown",this.now());
         u.cooledAt=this.now();
         u.cooldown=u.cooledAt+minutes*60000;
       } else text="答案错误，请重试。";
@@ -320,15 +317,12 @@ export class Logic {
     u.lastControl=Math.max(u.lastControl||0,x.mid);
     this.cancelBuffer(u,"会话状态已改变");
     expire(u);
-    if((x.cmd==="/trust" || x.cmd==="/reset") && u.cooldown>(u.rejectBefore||0)) {
-      u.rejectBefore=Math.min(this.now(),u.cooldown);
-      u.restrictedAt=u.cooledAt;
-      u.restrictionKind="cooldown";
-    }
+    if((x.cmd==="/reset" || (x.cmd==="/trust" && !u.ban)) && u.cooldown)
+      endRestriction(u,u.cooledAt,Math.min(this.now(),u.cooldown),"cooldown",this.now());
     switch(x.cmd) {
       case "/ban": u.ban=true; u.bannedAt=this.now(); u.verified=0; break;
       case "/unban":
-        u.rejectBefore=this.now();u.restrictedAt=u.bannedAt;u.restrictionKind="ban";
+        endRestriction(u,u.bannedAt,this.now(),"ban",this.now());
         u.ban=false;break;
       case "/reset": u.verified=0; u.cooldown=0; delete u.strikes; break;
       case "/trust":

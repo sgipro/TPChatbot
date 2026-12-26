@@ -5,7 +5,7 @@ import {MAX_MUTE,nextLimit} from "./rate.js";
 import {BAN_HINT_MS,MEDIA,mediaBlock,cacheBlock,blockKey} from "./media.js";
 import {diagnose} from "./diagnostics.js";
 import {shutdown} from "./shutdown.js";
-import {business,control,protectedCommand,paused,changeService,report} from "./service.js";
+import {business,control,protectedCommand,paused,pauseAt,changeService,report} from "./service.js";
 import {coordinate,prepay} from "./alerts.js";
 import {confirmation} from "./outage.js";
 import {telegram} from "./edge.js";
@@ -104,6 +104,25 @@ export class Engine extends Logic {
        this.noticeUntil.get("pause:"+x.uid)>=now+BAN_HINT_MS)
       result.headers.set("X-TP-Paused",first+"/"+end);
     return result;
+  }
+  async pausedStaff(x,sig,period,late) {
+    if(period.staffWarned?.includes(x.uid) || period.staffWarned?.length>=60) return response(200);
+    const db=this.db;
+    const {queued,service}=db.tx(m=>{
+      const service=m.service;
+      const current=late ? pauseAt(service,x.sent,this.now()) : service;
+      if(!current || current.pausedAt!==period.pausedAt) throw Error("pause changed");
+      (current.staffWarned??=[]).push(x.uid);
+      db.remember(x,sig);
+      return {queued:staffReport(db,x,late?"pauseLate":"pauseFirst"),service};
+    },true);
+    db.serviceCache=service;
+    if(queued) {
+      await this.schedule("cover");
+      if(!this.running && !(this.resumeAt>this.now()))
+        this.ctx.waitUntil(this.drain(true).catch(()=>console.warn("drain_interrupted")));
+    }
+    return response(200);
   }
   pauseResponse(x,now,sig,boundary=false) {
     const silent=()=>response(200);
@@ -209,31 +228,18 @@ export class Engine extends Logic {
           if(!this.running) await this.schedule("repair");
           return response(200);
         }
-        // An interruption must not turn a previously unseen message into a
-        // silent success. Never forward old business across a service epoch.
-        if(x.type==="private" && x.sent && (active || old) &&
+        // Reconcile older cycles before the current pause. Never treat
+        // an unconfirmed pre-pause submission as a completed rejection.
+        const period=(active || old) && pauseAt(state,x.sent,now);
+        if(x.type==="admin" && (period || active))
+          return await this.pausedStaff(x,sig,period||state,!!period);
+        if(x.type==="private" && period && x.sent*1000>period.pausedAt) {
+          x={...x,pausedReject:"late"};
+        } else if(x.type==="private" && x.sent && (active || old) &&
            (x.sent+1)*1000<=(active ? state.pausedAt : state.until) &&
            x.sent*1000<=state.pausedAt && x.sent*1000>(state.restoredAt||0)) {
           x={...x,pausedReject:true};
         } else if(active) {
-          if(x.type==="admin") {
-            // Store one decision per operator for the entire pause, even
-            // across midnight, extensions and restarts. No reply content.
-            if(state.staffWarned?.includes(x.uid) || state.staffWarned?.length>=60)
-              return response(200);
-            const {queued,service}=this.db.tx(m=>{
-              (m.service.staffWarned??=[]).push(x.uid);
-              this.db.remember(x,sig);
-              return {queued:staffReport(this.db,x,"pauseFirst"),service:m.service};
-            },true);
-            this.db.serviceCache=service;
-            if(queued) {
-              await this.schedule("cover");
-              if(!this.running && !(this.resumeAt>now))
-                this.ctx.waitUntil(this.drain(true).catch(()=>console.warn("drain_interrupted")));
-            }
-            return response(200);
-          }
           return this.pauseHint(this.pauseResponse(x,now,sig),state,x,now);
         } else if(old) {
           if((x.sent+1)*1000<=state.until) {

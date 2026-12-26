@@ -1,10 +1,10 @@
 import {chargeRate,ratePlan,strike} from "./rate.js";
-import {duringClosure,historyNotice,covers,rememberWait,shortenWait} from "./denials.js";
+import {duringClosure,historyNotice,restrictionAt,covers,rememberWait,shortenWait} from "./denials.js";
 import {staffReport} from "./staff.js";
 import {apiCeiling,rejection,outcome} from "./feedback.js";
 import {failureCode,scopeIssue} from "./issues.js";
 import {MEDIA,admitMedia,isMedia} from "./media.js";
-import {protectedCommand} from "./service.js";
+import {protectedCommand,pauseAt} from "./service.js";
 export const DAY = 86400000;
 export const LIMITS = Object.freeze({
   reads:3000000,writes:78000,ingress:0.76,updates:2000,api:8000,bytes:256*1024*1024,queue:256,
@@ -108,7 +108,7 @@ export class Store {
       const cfg=this.run("SELECT * FROM config WHERE id=1");
       if(cfg.scope!==expectedScope) throw new ScopeError("scope mismatch");
       const m=JSON.parse(cfg.usage), day=Math.floor(this.now()/DAY);
-      if(m.day!==day) Object.assign(m,{day,alerts:undefined,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
+      if(m.day!==day) Object.assign(m,{day,alerts:undefined,historyCost:0,read:0,write:0,received:0,api:0,reserved:0,pauseNotices:0,media:0,mediaGroups:0,
         rejectionsSent:0,firstAlerts:0,denialSkipped:0,unreported:0,denials:undefined,
         staffCancelled:0,controlDrops:0,writeKinds:undefined,staffLimited:0,staffFailed:0,staffReports:0,staffUnreported:0,mediaRejected:0,mediaClipped:0,mediaPartial:0});
       // Count earlier control admissions once when upgrading during a UTC day.
@@ -308,7 +308,9 @@ export class Store {
     const waiting=(ms,flood)=>{ wait=ms; muted=flood; onWait?.(ms,flood); };
     const blocked=(s,ms,why)=>{ scope=s; reason=why; onBlock?.(s,ms); };
     const groupKey=x.group && x.type==="private" ? "reject:"+prefix+x.uid+":"+x.group : "";
+    const historical=(reason,from,end)=>historyNotice(this,x,reason,from,end,LIMITS.writes*LIMITS.ingress);
     const deny=(kind,detail,history)=>{
+      if(history==="stop") return {denied:"historyStop"};
       if(history==="held") return {denied:"held"};
       if(x.type!=="private") return kind==="banned"?"banned":"limited";
       // Unavailable conversations return before the normal bucket. Bound
@@ -335,7 +337,11 @@ export class Store {
         this.run("INSERT OR IGNORE INTO rates VALUES(?,?,?)",groupKey,1,this.now());
         if(!scope && !muted) blocked("group",MEDIA.period);
       }
-      const queued=rejection(this,x,kind,wait,scope,reason,detail,limit,history==="last");
+      const queued=rejection(this,x,kind,wait,scope,reason,detail,limit,history?.last);
+      if(history) {
+        const m=this.meter;
+        m.historyCost=(m.historyCost||0)+m.write-history.before+2+(queued===true?32:0);
+      }
       return {denied:kind,queued,wait,range:range||limit?.range};
     };
     const result=this.tx(m=>{
@@ -353,7 +359,10 @@ export class Store {
         if(groupKey && this.run("SELECT 1 FROM rates WHERE id=?",groupKey)) {
           blocked("group",MEDIA.period);return "limited";
         }
-        if(user?.ban) return deny("banned");
+        // Only older dated messages can belong to a prior completed
+        // restriction. They still face the ban below before any admission.
+        if(user?.ban && !(x.type==="private" && x.sent && (x.sent+1)*1000<=user.bannedAt))
+          return deny("banned");
         if(x.type==="answer") {
           // A genuine answer can race the quiz API response. When only the
           // Telegram message ID is still unknown, queue and recheck at delivery.
@@ -377,25 +386,22 @@ export class Store {
         if(x.pausedReject) {
           if((!user && this.scope.endsWith(":import")) || user?.cooldown>this.now() || this.quiet(x.uid))
             return "limited";
-          if(x.pausedReject==="late")
+          if(x.pausedReject==="late") {
+            const p=pauseAt(m.service,x.sent,this.now());
             return deny("late","【未转发】发送时服务暂停，请核对后补发。",
-              historyNotice(this,x,"pause",Math.floor(m.service.pausedAt/1000)+1,Math.floor(m.service.until/1000)));
-          const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
-          if(!r.queued) throw new BudgetError(false,60000,"notice");
-          return r;
+              p && historical("pause",Math.floor(p.pausedAt/1000)+1,Math.floor(p.until/1000)));
+          }
         }
-        const pastCooldown=user?.cooldown && user.cooldown<=this.now()?user.cooldown:0;
         if(x.type==="private" && x.sent) {
-          const end=Math.max(user?.rejectBefore||0,pastCooldown);
-          if(x.sent*1000<end) {
-            const start=end===pastCooldown?user?.cooledAt:user?.restrictedAt;
-            if((x.sent+1)*1000>end || !start || x.sent*1000<=start)
-              return deny("boundary","【未转发】接收状态已变更，请重发。");
-            const why=end===pastCooldown?"cooldown":user.restrictionKind;
+          // A later pause or ban must not turn a proven earlier refusal
+          // into an unknown pre-pause submission or an ambiguous boundary.
+          const restriction=restrictionAt(user,x.sent,this.now());
+          if(Array.isArray(restriction)) {
+            const [start,end,why]=restriction;
             return deny("late",why==="cooldown"?"【未转发】发送时处于验证冷却期，请核对后补发。":
               why==="ban"?"【未转发】发送时已被封禁，请核对后补发。":
               "【未转发】发送时接收受限，请核对后补发。",
-              historyNotice(this,x,"restriction",Math.floor(start/1000)+1,Math.floor(end/1000)));
+              historical("restriction",Math.floor(start/1000)+1,Math.floor(end/1000)));
           }
           if(x.sent<user?.refusals?.at(-1)?.end) {
             const period=user.refusals.findLast(r=>covers(r,x,this.now()));
@@ -403,11 +409,19 @@ export class Store {
               return deny("boundary","【未转发】接收状态已变更，请重发。");
             if(period) return {denied:"held",range:period};
           }
+          const closure=duringClosure(user,x.sent);
+          if(closure)
+            return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。",
+              Array.isArray(closure) && historical("closed",closure[0]+1,closure[1]-1));
+          if(user?.ban) return deny("banned");
+          if(x.pausedReject) {
+            const r=deny("pause","【未转发】本条因服务暂停未完成接收，请确认服务已恢复后补发。");
+            if(!r.queued) throw new BudgetError(false,60000,"notice");
+            return r;
+          }
+          if(restriction==="boundary")
+            return deny("boundary","【未转发】接收状态已变更，请重发。");
         }
-        const closure=duringClosure(user,x.sent);
-        if(closure)
-          return deny("late","【未转发】发送时会话已关闭或刚恢复，请核对后重发。",
-            Array.isArray(closure) && historyNotice(this,x,"closed",closure[0]+1,closure[1]-1));
         if(x.type==="private" && user?.cooldown>this.now() && !user.closed) {
           wait=user.cooldown-this.now();
           return deny("cooldown");
